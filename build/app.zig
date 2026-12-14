@@ -51,6 +51,7 @@ pub fn buildAppArtifact(b: *Build, cfg: Config) !AppArtifact {
     const options = b.addOptions();
     options.addOption(profiles_mod.Window, "window", cfg.window);
     options.addOption(bool, "renderer_debug", cfg.optimize == .debug);
+    options.addOption([]const u8, "version", gitVersion(b));
 
     zerrotty_mod.addImport("build_options", options.createModule());
     zerrotty_mod.addImport("zerotty", zerrotty_mod);
@@ -174,4 +175,17 @@ pub fn buildAppStep(b: *Build, cfg: Config, check_only: bool) !*Build.Step {
             return install;
         },
     }
+}
+
+fn gitVersion(b: *std.Build) []const u8 {
+    return runGit(b, &.{ "git", "describe", "--tags", "--always", "--dirty" }) orelse "unknown";
+}
+
+fn runGit(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    const result = b.runFallible(argv, .{});
+
+    if (result == .success)
+        return std.mem.trim(u8, result.success, "\n\r\t");
+
+    return null;
 }

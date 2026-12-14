@@ -1,6 +1,8 @@
 const std = @import("std");
 const clap = @import("clap");
 
+const build_options = @import("build_options");
+
 pub const CliArgs = struct {
     command: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
@@ -51,7 +53,8 @@ pub fn parseArgs(alloc: std.mem.Allocator, io: std.Io, args: std.process.Args) !
     }
 
     if (res.args.version != 0) {
-        try writer.writeAll("v0.0.3\n");
+        try writer.writeAll(build_options.version);
+        try writer.writeByte('\n');
         cli_args.exit = true;
     }
 
