@@ -45,6 +45,9 @@ pub fn wireCore(b: *Build, mod: *Build.Module, cfg: ResolvedConfig) void {
 
     // const zg_dep = b.dependency("zg", .{ .target = target, .optimize = optimize });
     // mod.addImport("Graphemes", zg_dep.module("Graphemes"));
+
+    const clap = b.dependency("clap", .{});
+    mod.addImport("clap", clap.module("clap"));
 }
 
 /// Vulkan binding + headers. Always required (renderer is fixed to Vulkan).

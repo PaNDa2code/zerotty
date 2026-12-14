@@ -4,8 +4,18 @@ const build_options = @import("build_options");
 
 const App = @import("App.zig");
 
+const zerotty = @import("zerotty");
+
 pub fn main(init: std.process.Init) !void {
-    var app = try App.init(init.gpa, init.io, init.environ_map);
+    var cli_args = zerotty.cli_args.parseArgs(init.gpa, init.io, init.minimal.args) catch |err| {
+        std.log.err("failed to parse command line arguments: {}", .{err});
+        std.process.exit(2);
+    };
+    defer cli_args.deinit();
+
+    if (cli_args.exit) return;
+
+    var app = try App.init(init.gpa, init.io, init.environ_map, cli_args);
     defer app.deinit();
 
     try app.run();
@@ -37,7 +47,12 @@ pub fn wWinMain(
         std.debug.panic("{}", .{err});
     defer env_map.deinit();
 
-    var app = App.init(alloc, threaded.io(), &env_map) catch |err|
+    var cli_args = zerotty.cli_args.CliArgs{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer cli_args.deinit();
+
+    var app = App.init(alloc, threaded.io(), &env_map, cli_args) catch |err|
         std.debug.panic("{}", .{err});
     defer app.deinit();
 

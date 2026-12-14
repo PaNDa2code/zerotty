@@ -15,6 +15,8 @@ stderr: ?File = null,
 pub const StartOptions = struct {
     exe_path: []const u8,
 
+    /// Arguments passed to the executable, i.e. `argv[1..]`. The program name
+    /// (`argv[0]`) is added automatically from `exe_path`.
     exe_args: []const []const u8 = &.{},
     cwd_path: ?[]const u8 = null,
     pty: ?Pty = null,
@@ -59,6 +61,48 @@ pub fn wait(self: *const Process, block: bool) !WaitResult {
 }
 
 pub fn deinit(_: *Process) void {}
+
+/// Append `arg` to a UTF-8 command line, quoting/escaping it according to the
+/// parsing rules used by `CommandLineToArgvW` and the MSVC CRT.
+fn appendWindowsArg(allocator: Allocator, list: *std.ArrayList(u8), arg: []const u8) !void {
+    var needs_quotes = arg.len == 0;
+    for (arg) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '"') {
+            needs_quotes = true;
+            break;
+        }
+    }
+
+    if (needs_quotes) try list.append(allocator, '"');
+
+    var backslashes: usize = 0;
+    for (arg) |ch| {
+        switch (ch) {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote must be doubled, plus one to escape it.
+                try list.appendNTimes(allocator, '\\', backslashes * 2 + 1);
+                try list.append(allocator, '"');
+                backslashes = 0;
+            },
+            else => {
+                if (backslashes > 0) {
+                    try list.appendNTimes(allocator, '\\', backslashes);
+                    backslashes = 0;
+                }
+                try list.append(allocator, ch);
+            },
+        }
+    }
+
+    if (needs_quotes) {
+        // Trailing backslashes must be doubled so they do not escape the quote.
+        try list.appendNTimes(allocator, '\\', backslashes * 2);
+        try list.append(allocator, '"');
+    } else if (backslashes > 0) {
+        try list.appendNTimes(allocator, '\\', backslashes);
+    }
+}
 
 fn startWindows(
     io: std.Io,
@@ -114,6 +158,16 @@ fn startWindows(
 
     const pathW = try utf8ToUtf16LeAllocZ(arina, path);
 
+    // Build the command line: the program name first, then the extra args.
+    // `CreateProcessW` takes a single string, so each element must be quoted.
+    var cmd_line_utf8: std.ArrayList(u8) = .empty;
+    try appendWindowsArg(arina, &cmd_line_utf8, path);
+    for (options.exe_args) |arg| {
+        try cmd_line_utf8.append(arina, ' ');
+        try appendWindowsArg(arina, &cmd_line_utf8, arg);
+    }
+    const cmd_line = try utf8ToUtf16LeAllocZ(arina, cmd_line_utf8.items);
+
     const cwd = if (options.cwd_path) |cwd_path| (try utf8ToUtf16LeAllocZ(arina, cwd_path)).ptr else null;
 
     var env_block: ?*anyopaque = null;
@@ -143,7 +197,7 @@ fn startWindows(
 
     const rc = win32thread.CreateProcessW(
         pathW.ptr,
-        null,
+        cmd_line.ptr,
         null,
         null,
         0,
@@ -210,13 +264,15 @@ fn startLinux(
     pathZbuf[pathZlen] = 0;
     const pathZptr = pathZbuf[0..pathZlen :0].ptr;
 
-    var argZptrs: []?[*:0]u8 = try arina.alloc(?[*:0]u8, options.exe_args.len + 1);
+    // argv[0] is the program name; the caller-provided args follow it.
+    var argZptrs: []?[*:0]u8 = try arina.alloc(?[*:0]u8, options.exe_args.len + 2);
+    argZptrs[0] = pathZptr;
     for (options.exe_args, 0..) |arg, i| {
         const buf = try arina.allocSentinel(u8, arg.len, 0);
         @memcpy(buf, arg);
-        argZptrs[i] = buf.ptr;
+        argZptrs[i + 1] = buf.ptr;
     }
-    argZptrs[options.exe_args.len] = null;
+    argZptrs[options.exe_args.len + 1] = null;
 
     const envZ: [*:null]const ?[*:0]u8 = envz: {
         var it = options.environ_map.iterator();
@@ -236,11 +292,59 @@ fn startLinux(
         break :envz envSentinel.ptr;
     };
 
+    const cwdZ: ?[*:0]const u8 = if (options.cwd_path) |cwd_path| blk: {
+        if (std.mem.indexOfScalar(u8, cwd_path, 0) != null) return error.BadPathName;
+        const buf = try arina.allocSentinel(u8, cwd_path.len, 0);
+        @memcpy(buf, cwd_path);
+        break :blk buf.ptr;
+    } else null;
+
+    var err_pipe: [2]posix.fd_t = undefined;
+    switch (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true }))) {
+        .SUCCESS => {},
+        .MFILE, .NFILE, .NOMEM => return error.SystemResources,
+        else => return error.PipeFailed,
+    }
+
     const pid: isize = @bitCast(linux.fork());
 
-    if (pid < 0) return error.ForkFailed;
+    if (pid < 0) {
+        _ = linux.close(err_pipe[0]);
+        _ = linux.close(err_pipe[1]);
+        return error.ForkFailed;
+    }
 
     if (pid != 0) {
+        _ = linux.close(err_pipe[1]);
+
+        var errno_bytes: [4]u8 = undefined;
+        var total_read: usize = 0;
+        while (total_read < errno_bytes.len) {
+            const n = linux.read(
+                err_pipe[0],
+                errno_bytes[total_read..].ptr,
+                errno_bytes.len - total_read,
+            );
+            switch (linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) break;
+                    total_read += n;
+                },
+                .INTR => continue,
+                else => break,
+            }
+        }
+        _ = linux.close(err_pipe[0]);
+
+        if (total_read == errno_bytes.len) {
+            const child_pid: posix.pid_t = @truncate(pid);
+            var status: i32 = 0;
+            while (linux.errno(linux.waitpid(child_pid, &status, 0)) == .INTR) {}
+            if (options.pty) |p| _ = linux.close(p.slave);
+            const child_err: linux.E = @fromBackingInt(@intCast(std.mem.readInt(u32, &errno_bytes, .little)));
+            return errnoToStartError(child_err);
+        }
+
         if (options.pty) |p| {
             process.stdin = .{ .handle = p.master, .flags = .{ .nonblocking = true } };
             process.stdout = .{ .handle = p.master, .flags = .{ .nonblocking = true } };
@@ -249,6 +353,28 @@ fn startLinux(
         }
         process.id = @truncate(pid);
         return process;
+    }
+
+    _ = linux.close(err_pipe[0]);
+
+    var err_fd = err_pipe[1];
+    if (err_fd <= 2) {
+        const duped = linux.fcntl(err_fd, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+        if (linux.errno(duped) == .SUCCESS) {
+            _ = linux.close(err_fd);
+            err_fd = @intCast(duped);
+        }
+    }
+
+    if (cwdZ) |cwd| {
+        while (true) {
+            const err = linux.errno(linux.chdir(cwd));
+            switch (err) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => writeErrPipeAndExit(err_fd, err, 1),
+            }
+        }
     }
 
     // TODO: implement macOS syscalls
@@ -265,7 +391,54 @@ fn startLinux(
     }
 
     const ret = linux.execve(pathZptr, @ptrCast(argZptrs.ptr), envZ);
-    _ = linux.exit(@intCast(ret));
+    writeErrPipeAndExit(err_fd, linux.errno(ret), 127);
+}
+
+const LinuxStartError = error{
+    FileNotFound,
+    NotDir,
+    AccessDenied,
+    NameTooLong,
+    SymLinkLoop,
+    SystemResources,
+    FileSystem,
+    IsDir,
+    InvalidExe,
+    Unexpected,
+};
+
+fn errnoToStartError(err: linux.E) LinuxStartError {
+    return switch (err) {
+        .NOENT => error.FileNotFound,
+        .NOTDIR => error.NotDir,
+        .ACCES, .PERM => error.AccessDenied,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
+        .NOMEM, .AGAIN => error.SystemResources,
+        .IO => error.FileSystem,
+        .ISDIR => error.IsDir,
+        .NOEXEC => error.InvalidExe,
+        else => error.Unexpected,
+    };
+}
+
+fn writeErrPipeAndExit(fd: posix.fd_t, err: linux.E, exit_code: i32) noreturn {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, @intCast(@backingInt(err)), .little);
+    var written: usize = 0;
+    while (written < buf.len) {
+        const n = linux.write(fd, buf[written..].ptr, buf.len - written);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) break;
+                written += n;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    _ = linux.close(fd);
+    linux.exit(exit_code);
 }
 
 fn terminatePosix(self: *Process) void {
@@ -303,7 +476,7 @@ fn findPathAlloc(
     const sep = std.fs.path.sep;
     const delimiter = std.fs.path.delimiter;
 
-    if (std.fs.path.isAbsolute(exe) or std.mem.indexOfAny(u8, exe, "/\\") != 0)
+    if (std.fs.path.isAbsolute(exe) or std.mem.indexOfAny(u8, exe, "/\\") != null)
         return try allocator.dupe(u8, exe);
 
     if (std.mem.containsAtLeastScalar(u8, exe, 1, sep)) return exe;
@@ -390,6 +563,149 @@ test "Process + Pty" {
     child.terminate();
 
     try std.testing.expect(try child.wait(true) == .ended);
+}
+
+test "Process passes exe_args" {
+    var map = try std.testing.environ
+        .createMap(std.testing.allocator);
+    defer map.deinit();
+
+    const args: []const []const u8 = if (os == .windows)
+        &.{ "/c", "exit 3" }
+    else
+        &.{ "-c", "exit 3" };
+
+    var child = try Process.start(std.testing.io, std.testing.allocator, .{
+        .exe_path = if (os == .windows) "cmd" else "bash",
+        .exe_args = args,
+        .environ_map = &map,
+    });
+    defer child.deinit();
+
+    try std.testing.expectEqual(
+        Process.WaitResult{ .ended = 3 },
+        try child.wait(true),
+    );
+}
+
+test "Process passes cwd_path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_path);
+
+    var map = try std.testing.environ.createMap(std.testing.allocator);
+    defer map.deinit();
+
+    const args: []const []const u8 = if (os == .windows)
+        &.{ "/c", "type nul > cwd_marker.txt" }
+    else
+        &.{ "-c", ": > cwd_marker.txt" };
+
+    var child = try Process.start(std.testing.io, std.testing.allocator, .{
+        .exe_path = if (os == .windows) "cmd" else "bash",
+        .exe_args = args,
+        .cwd_path = tmp_path,
+        .environ_map = &map,
+    });
+    defer child.deinit();
+
+    try std.testing.expectEqual(
+        Process.WaitResult{ .ended = 0 },
+        try child.wait(true),
+    );
+
+    const marker = try tmp.dir.openFile(std.testing.io, "cwd_marker.txt", .{});
+    marker.close(std.testing.io);
+}
+
+test "Process + Pty passes cwd_path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_path);
+
+    var pty: Pty = try .open(.{
+        .size = .{ .height = 100, .width = 100 },
+    });
+    defer pty.close();
+
+    var map = try std.testing.environ.createMap(std.testing.allocator);
+    defer map.deinit();
+
+    const args: []const []const u8 = if (os == .windows)
+        &.{ "/c", "type nul > pty_cwd_marker.txt" }
+    else
+        &.{ "-c", ": > pty_cwd_marker.txt" };
+
+    var child = try Process.start(std.testing.io, std.testing.allocator, .{
+        .exe_path = if (os == .windows) "cmd" else "bash",
+        .exe_args = args,
+        .cwd_path = tmp_path,
+        .pty = pty,
+        .environ_map = &map,
+    });
+    defer child.deinit();
+
+    try std.testing.expectEqual(
+        Process.WaitResult{ .ended = 0 },
+        try child.wait(true),
+    );
+
+    const marker = try tmp.dir.openFile(std.testing.io, "pty_cwd_marker.txt", .{});
+    marker.close(std.testing.io);
+}
+
+test "Process fails with nonexistent or non-directory cwd_path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_path);
+
+    const file = try tmp.dir.createFile(std.testing.io, "not_a_dir", .{});
+    file.close(std.testing.io);
+
+    const missing_path = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "missing" });
+    defer std.testing.allocator.free(missing_path);
+
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "not_a_dir" });
+    defer std.testing.allocator.free(file_path);
+
+    var map = try std.testing.environ.createMap(std.testing.allocator);
+    defer map.deinit();
+
+    const exe = if (os == .windows) "cmd" else "bash";
+    const args: []const []const u8 = if (os == .windows)
+        &.{ "/c", "exit 0" }
+    else
+        &.{ "-c", "exit 0" };
+
+    const missing_res = Process.start(std.testing.io, std.testing.allocator, .{
+        .exe_path = exe,
+        .exe_args = args,
+        .cwd_path = missing_path,
+        .environ_map = &map,
+    });
+    if (os == .windows) {
+        try std.testing.expectError(error.CreateProcessFailed, missing_res);
+    } else {
+        try std.testing.expectError(error.FileNotFound, missing_res);
+    }
+
+    const file_res = Process.start(std.testing.io, std.testing.allocator, .{
+        .exe_path = exe,
+        .exe_args = args,
+        .cwd_path = file_path,
+        .environ_map = &map,
+    });
+    if (os == .windows) {
+        try std.testing.expectError(error.CreateProcessFailed, file_res);
+    } else {
+        try std.testing.expectError(error.NotDir, file_res);
+    }
 }
 
 const std = @import("std");

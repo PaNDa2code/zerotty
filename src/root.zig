@@ -12,6 +12,8 @@ pub const AssetsManager = @import("AssetsManager.zig");
 
 pub const config = @import("config.zig");
 
+pub const cli_args = @import("cli_args.zig");
+
 comptime {
     @import("std").testing.refAllDecls(@This());
 }

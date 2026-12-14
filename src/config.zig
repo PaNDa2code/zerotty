@@ -54,7 +54,7 @@ pub const ConfigJson = struct {
     }
 };
 
-fn configFile(
+fn defaultConfigFile(
     io: std.Io,
     allocator: std.mem.Allocator,
     env_map: *std.process.Environ.Map,
@@ -71,19 +71,17 @@ fn configFile(
     return config_dir.openFile(io, "zerotty.json", .{});
 }
 
-pub fn getConfig(
+fn parseConfigFile(
     io: std.Io,
-    env_map: *std.process.Environ.Map,
     allocator: std.mem.Allocator,
+    config_file: std.Io.File,
 ) !Config {
-    const config_file = try configFile(io, allocator, env_map);
-    defer config_file.close(io);
-
     const size = try config_file.length(io);
     const data = try allocator.alloc(u8, @intCast(size));
     defer allocator.free(data);
 
-    _ = try config_file.readPositionalAll(io, data, 0);
+    const read_len = try config_file.readPositionalAll(io, data, 0);
+    if (read_len != data.len) return error.UnexpectedEndOfFile;
 
     const config = try std.json.parseFromSlice(
         ConfigJson,
@@ -97,6 +95,37 @@ pub fn getConfig(
     return config.value.resolve();
 }
 
+/// Parse a config file from an explicit path.
+pub fn parseConfig(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+) !Config {
+    std.log.debug("config path {s}", .{path});
+
+    const config_file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer config_file.close(io);
+
+    return parseConfigFile(io, allocator, config_file);
+}
+
+/// Load the config from `config_path` when given, otherwise from the default
+/// location (`$HOME/.config/zerotty.json`).
+pub fn getConfig(
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    allocator: std.mem.Allocator,
+    config_path: ?[]const u8,
+) !Config {
+    if (config_path) |path|
+        return parseConfig(io, allocator, path);
+
+    const config_file = try defaultConfigFile(io, allocator, env_map);
+    defer config_file.close(io);
+
+    return parseConfigFile(io, allocator, config_file);
+}
+
 test Config {
     var parsed = try std.json.parseFromSlice(
         Config,
@@ -107,4 +136,19 @@ test Config {
     defer parsed.deinit();
 
     try std.testing.expectEqual(@as(u32, 32), parsed.value.font_size);
+}
+
+test "parseConfig reads an explicit path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const config_file = try tmp.dir.createFile(std.testing.io, "zerotty.json", .{});
+    try config_file.writeStreamingAll(std.testing.io, "{\"font_size\": 48}");
+    config_file.close(std.testing.io);
+
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "zerotty.json", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+
+    const config = try parseConfig(std.testing.io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(u32, 48), config.font_size);
 }

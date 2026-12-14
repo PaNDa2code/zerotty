@@ -18,6 +18,7 @@ pub fn init(
     env: *std.process.Environ.Map,
     allocator: std.mem.Allocator,
     shell_path: []const u8,
+    cwd_path: ?[]const u8,
     shell_args: []const []const u8,
     pty_rows: u16,
     pty_columns: u16,
@@ -34,6 +35,7 @@ pub fn init(
     const shell = try Process.start(io, allocator, .{
         .exe_path = shell_path,
         .exe_args = shell_args,
+        .cwd_path = cwd_path,
         .environ_map = env,
         .pty = pty,
     });

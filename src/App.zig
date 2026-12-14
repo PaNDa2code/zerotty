@@ -104,6 +104,7 @@ pub fn init(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *std.process.Environ.Map,
+    cli_args: zerotty.cli_args.CliArgs,
 ) !App {
     AssetsManager.instance =
         if (builtin.mode == .small)
@@ -116,10 +117,13 @@ pub fn init(
                 AssetsManager.assets_tar,
             );
 
-    const config = zerotty.config.getConfig(io, environ_map, allocator) catch |err| blk: {
-        log.err("getConfig: {} -- using the defulat config", .{err});
-        break :blk Config{};
-    };
+    const config: Config = if (cli_args.no_config)
+        .{}
+    else
+        zerotty.config.getConfig(io, environ_map, allocator, cli_args.config) catch |err| blk: {
+            log.err("getConfig: {} -- using the default config", .{err});
+            break :blk Config{};
+        };
 
     const loaded_fonts = try loadFaces(allocator, @floatFromInt(config.font_size));
 
@@ -157,17 +161,29 @@ pub fn init(
         },
     );
 
-    const shell_path = switch (os_tag) {
-        .linux => environ_map.get("SHELL") orelse "/bin/sh",
-        .windows => environ_map.get("COMSPEC") orelse
-            "C:\\Windows\\System32\\cmd.exe",
-
-        else => @panic("Not supported"),
+    const default_shell_path = switch (os_tag) {
+        .linux => blk: {
+            const s = environ_map.get("SHELL") orelse "";
+            break :blk if (s.len == 0) "/bin/sh" else s;
+        },
+        .windows => environ_map.get("COMSPEC") orelse "C:\\Windows\\System32\\cmd.exe",
+        else => @compileError("Not supported"),
     };
 
+    const exe_path = default_shell_path;
+
+    const cmd_flag = if (os_tag == .windows) "/c" else "-c";
+    var cmd_args: [2][]const u8 = undefined;
+
+    const exe_args: []const []const u8 = if (cli_args.command) |c| blk: {
+        cmd_args = .{ cmd_flag, c };
+        break :blk &cmd_args;
+    } else &.{};
+
     const terminal = try Terminal.init(io, environ_map, allocator, .{
-        .shell_path = shell_path,
-        .shell_args = &.{shell_path},
+        .shell_path = exe_path,
+        .shell_args = exe_args,
+        .cwd_path = cli_args.cwd,
         .rows = initial_rows,
         .cols = initial_cols,
         .fg_color = config.fg_color,
