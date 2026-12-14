@@ -14,6 +14,25 @@ const CursorMoveAction = union(enum) {
     relative: struct { dx: i32 = 0, dy: i32 = 0 },
 };
 
+pub const DECRQCRA = struct {
+    pid: u8,
+    /// page number
+    pp: u1,
+    /// top row
+    pt: u16,
+    /// left column
+    pl: u16,
+    /// bottom row
+    pb: u16,
+    /// right column
+    pr: u16,
+};
+
+pub const DECCKSR = struct {
+    pid: u8,
+    checksum: u16,
+};
+
 const VTColor = union(enum) {
     ansi_index: color.ansi.ColorIndex,
     true_color: color.RGBA,
@@ -27,6 +46,16 @@ const VTColor = union(enum) {
             .true_color => |c| writer.print("rgba({},{},{},{})", .{ c.r, c.g, c.b, c.a }),
         };
     }
+};
+
+const XtermWinops = enum(u32) {
+    text_area_size_in_pixels = 14,
+    cell_size_in_pixels = 16,
+    text_area_size_in_chars = 18,
+    screen_size_in_chars = 19,
+    icon_label = 20,
+    window_title = 21,
+    _,
 };
 
 pub const Action = union(enum) {
@@ -49,6 +78,7 @@ pub const Action = union(enum) {
     },
 
     set_title: []const u8,
+    set_icon_label: []const u8,
     set_charset: Emulator.Charset,
 
     set_cursor_style: Emulator.CursorStyle,
@@ -75,6 +105,10 @@ pub const Action = union(enum) {
     /// `CSI ? 6 n`, which requires a `?` in the reply.
     cursor_pos_report: struct { extended: bool = false },
 
+    /// for automated testing (esctest2)
+    checksum_request: DECRQCRA,
+    xterm_winops: XtermWinops,
+
     pub fn format(
         self: Action,
         writer: *std.Io.Writer,
@@ -85,7 +119,7 @@ pub const Action = union(enum) {
                 .abs => |abs| writer.print("Action.cursor_move.abs({?},{?})", .{ abs.x, abs.y }),
                 .relative => |rel| writer.print("Action.cursor_move.relative({},{})", .{ rel.dx, rel.dy }),
             },
-            .set_title => |title| writer.print("Action.set_title({s})", .{title}),
+            .set_title => |title| writer.print("Action.set_title({f})", .{std.zig.fmtString(title)}),
             .cursor_pos_report => |cpr| writer.print("Action.cursor_pos_report({})", .{cpr.extended}),
             .erase_display => |mode| writer.print("Action.erase_display({})", .{@backingInt(mode)}),
             .erase_line => |mode| writer.print("Action.erase_line({})", .{@backingInt(mode)}),
@@ -115,10 +149,33 @@ pub const Action = union(enum) {
 // Only SGR can emit more than one, and it emits at most one per parameter.
 pub const ActionQueue = zerotty.ds.queue.BoundedQueue(Action, .reset_style, 16);
 
+/// Log every printable byte as it is decoded. Extremely noisy: only enable
+/// while hunting a specific rendering/decoding bug.
+const trace_print = false;
+
+/// Longest escape sequence that is reconstructed for `log.warn` messages.
+const sequence_dump_len = 64;
+
+/// Emit a warning for every escape sequence this decoder does not implement.
+/// Flip to `false` once the coverage gaps have been found and the log is too
+/// noisy to be useful.
+const warn_unhandled = true;
+
+/// `log.warn`, but removable at compile time via `warn_unhandled`.
+inline fn warn(comptime format: []const u8, args: anytype) void {
+    if (comptime warn_unhandled) log.warn(format, args);
+}
+
 /// Decodes vt state-machine to `Action`
 pub const Decoder = struct {
     osc_buffer: [128]u8 = @splat(0),
     osc_len: usize = 0,
+    /// An OSC string longer than `osc_buffer` was received.
+    osc_truncated: bool = false,
+
+    /// DCS payloads are not decoded. This is set after the first payload byte
+    /// so one DCS sequence produces one warning instead of one per byte.
+    in_dcs: bool = false,
 
     utf8_buffer: [4]u8 = @splat(0),
     utf8_len: u8 = 0,
@@ -134,13 +191,25 @@ pub fn vtparserEntry(state: *const vt.ParserData, to_action: vt.Action, char: u8
     var actions: ActionQueue = .{};
     decode(state, to_action, char, &terminal.decoder, &actions);
 
-    log.debug("{s} 0x{X} params = {any}", .{
-        @tagName(to_action),               char,
-        state.params[0..state.num_params],
-    });
+    // PRINT/OSC_PUT/PUT fire once per byte and would flood the log. Their
+    // decoded form is logged as an `apply` line below instead.
+    switch (to_action) {
+        .PRINT, .OSC_PUT, .PUT => {},
+        else => log.debug("vt event {s} char=0x{X:0>2} params={any} intermediates={f}", .{
+            @tagName(to_action),
+            char,
+            state.params[0..@min(@as(usize, state.num_params), state.params.len)],
+            std.zig.fmtString(state.intermediate_chars[0..@min(@as(usize, state.num_intermediate_chars), state.intermediate_chars.len)]),
+        }),
+    }
 
     while (actions.pop()) |action| {
-        log.debug("{f}", .{action});
+        switch (action) {
+            .print => |codepoint| if (comptime trace_print) {
+                log.debug("apply print U+{X}", .{codepoint});
+            },
+            else => log.debug("apply {f}", .{action}),
+        }
         apply(terminal, action);
     }
 }
@@ -153,19 +222,29 @@ pub fn decode(
     decoder: *Decoder,
     out: *ActionQueue,
 ) void {
+    // PUT is only emitted for DCS passthrough. Any other event means the DCS
+    // (if any) has ended.
+    if (to_action != .PUT) decoder.in_dcs = false;
+
     switch (to_action) {
         .CSI_DISPATCH => decodeCsi(state, char, out),
         .ESC_DISPATCH => decodeEsc(state, char, out),
         .PRINT => decodePrint(decoder, char, out),
-        .OSC_START => decoder.osc_len = 0,
+        .OSC_START => {
+            decoder.osc_len = 0;
+            decoder.osc_truncated = false;
+        },
         .OSC_PUT => {
             if (decoder.osc_len < decoder.osc_buffer.len) {
                 decoder.osc_buffer[decoder.osc_len] = char;
                 decoder.osc_len += 1;
+            } else {
+                decoder.osc_truncated = true;
             }
         },
         .OSC_END => decodeOsc(decoder, out),
         .EXECUTE => decodeExecute(state, char, out),
+        .PUT => warnUnhandledDcs(decoder, state, char),
         else => {},
     }
 }
@@ -241,6 +320,13 @@ pub fn apply(terminal: *Terminal, action: Action) void {
             terminal.emulator.title_updated = true;
         },
 
+        .set_icon_label => |label| {
+            const to_copy = @min(terminal.emulator.icon_label.len, label.len);
+            @memcpy(terminal.emulator.icon_label[0..to_copy], label[0..to_copy]);
+            terminal.emulator.icon_label_len = to_copy;
+            terminal.emulator.icon_label_updated = true;
+        },
+
         .set_charset => |charset| terminal.decoder.charset = charset,
 
         .set_cursor_style => |cursor_style| {
@@ -252,8 +338,11 @@ pub fn apply(terminal: *Terminal, action: Action) void {
         },
 
         .linefeed => terminal.grid.linefeed(terminal.allocator) catch unreachable,
+
         .carriage_return => terminal.grid.carriageReturn(),
+
         .backspace => backspace(terminal),
+
         .bell => {
             if (terminal.emulator.bell_action_callback) |callback|
                 callback(terminal.emulator.bell_action_data);
@@ -270,12 +359,73 @@ pub fn apply(terminal: *Terminal, action: Action) void {
                 col,
             }) catch return;
 
+            log.debug("reply CPR {f}", .{std.zig.fmtString(reply)});
             terminal.emulator.reply_len += reply.len;
+        },
+
+        .checksum_request => |decrqcra| {
+            const deccksr = terminal.checksumDecrqcra(decrqcra);
+
+            const buffer = terminal.emulator.reply_buffer[terminal.emulator.reply_len..];
+
+            const reply = std.fmt.bufPrint(
+                buffer,
+                "\x1bP{d}!~{X:04}\x1b\\",
+                .{ deccksr.pid, deccksr.checksum },
+            ) catch return;
+
+            log.debug("reply DECCKSR {f}", .{std.zig.fmtString(reply)});
+            terminal.emulator.reply_len += reply.len;
+        },
+
+        .xterm_winops => |op| {
+            const buffer = terminal.emulator.reply_buffer[terminal.emulator.reply_len..];
+            switch (op) {
+                .text_area_size_in_pixels => {},
+
+                .text_area_size_in_chars,
+                .screen_size_in_chars,
+                => {
+                    const rows = terminal.grid.visable_rows;
+                    const cols = terminal.grid.rows_width;
+
+                    const reply = std.fmt.bufPrint(
+                        buffer,
+                        "\x1b[8;{d};{d}t",
+                        .{ rows, cols },
+                    ) catch return;
+
+                    terminal.emulator.reply_len += reply.len;
+                },
+
+                .icon_label, .window_title => {
+                    const reply = std.fmt.bufPrint(
+                        buffer,
+                        "\x1b]l{s}\x1b\\",
+                        .{terminal.emulator.title[0..terminal.emulator.title_len]},
+                    ) catch return;
+
+                    terminal.emulator.reply_len += reply.len;
+                },
+                else => {},
+            }
         },
     }
 }
 
 fn decodeCsi(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    // The branches below that handle private markers inspect the intermediates
+    // themselves. Every other CSI this decoder knows is the plain form
+    // `CSI Ps... F`, so anything with intermediates (`?`, `>`, `!`, space, ...)
+    // is a different function we do not implement.
+    switch (char) {
+        'n', 'h', 'l', 'q', 'y' => {},
+        else => if (state.num_intermediate_chars != 0) {
+            warnUnhandledCsi(state, char);
+            return;
+        },
+    }
+
     switch (char) {
         'm' => decodeSgr(state, out),
 
@@ -311,35 +461,52 @@ fn decodeCsi(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
             const col = positionParam(state, 0, 1);
             out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .x = col } } });
         },
-        's' => out.pushAssumeCapacity(.save_cursor),
+        's' => if (state.num_params >= 2)
+            // `CSI Pl ; Pr s` is DECSLRM (set left/right margins), not SCOSC.
+            warnUnhandledCsi(state, char)
+        else
+            out.pushAssumeCapacity(.save_cursor),
         'u' => out.pushAssumeCapacity(.restore_cursor),
 
         'n' => { // DSR — Device Status Report
-            if (paramOr(state, 0, 0) == 6) {
-                out.pushAssumeCapacity(.{ .cursor_pos_report = .{
-                    .extended = state.num_intermediate_chars == 1 and
-                        state.intermediate_chars[0] == '?',
-                } });
+            const is_private = state.num_intermediate_chars == 1 and
+                state.intermediate_chars[0] == '?';
+
+            if (paramOr(state, 0, 0) == 6 and
+                (state.num_intermediate_chars == 0 or is_private))
+            {
+                out.pushAssumeCapacity(.{ .cursor_pos_report = .{ .extended = is_private } });
+            } else {
+                warnUnhandledCsi(state, char);
             }
         },
 
         'h', 'l' => {
-            if (state.num_intermediate_chars == 1 and state.intermediate_chars[0] == '?') {
-                var i: usize = 0;
-                while (i < state.num_params) : (i += 1) {
-                    switch (state.params[i]) {
-                        25 => out.pushAssumeCapacity(.{ .set_cursor_visible = char == 'h' }),
-                        47, 1047, 1049 => out.pushAssumeCapacity(.{ .set_alt_screen = char == 'h' }),
-                        1048 => {
-                            if (char == 'h')
-                                out.pushAssumeCapacity(.save_cursor)
-                            else
-                                out.pushAssumeCapacity(.restore_cursor);
-                        },
-                        else => {},
-                    }
+            const is_private = state.num_intermediate_chars == 1 and
+                state.intermediate_chars[0] == '?';
+
+            if (!is_private or state.num_params == 0) {
+                warnUnhandledCsi(state, char);
+                return;
+            }
+
+            var all_handled = true;
+            const params = state.params[0..@min(@as(usize, state.num_params), state.params.len)];
+            for (params) |mode| {
+                switch (mode) {
+                    25 => out.pushAssumeCapacity(.{ .set_cursor_visible = char == 'h' }),
+                    47, 1047, 1049 => out.pushAssumeCapacity(.{ .set_alt_screen = char == 'h' }),
+                    1048 => {
+                        if (char == 'h')
+                            out.pushAssumeCapacity(.save_cursor)
+                        else
+                            out.pushAssumeCapacity(.restore_cursor);
+                    },
+                    else => all_handled = false,
                 }
             }
+
+            if (!all_handled) warnUnhandledCsi(state, char);
         },
         'q' => {
             if (state.num_intermediate_chars == 1 and
@@ -353,10 +520,101 @@ fn decodeCsi(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
                     else => .block,
                 };
                 out.pushAssumeCapacity(.{ .set_cursor_style = .{ .shape = shape, .blink = blink } });
+            } else {
+                warnUnhandledCsi(state, char);
             }
         },
-        else => {},
+
+        'y' => {
+            if (state.num_intermediate_chars == 1 and state.intermediate_chars[0] == '*') {
+                var request = std.mem.zeroes(DECRQCRA);
+
+                if (state.num_params > 0) request.pid = @truncate(state.params[0]);
+                if (state.num_params > 1) request.pp = @truncate(state.params[1]);
+                if (state.num_params > 2) request.pt = @truncate(state.params[2]);
+                if (state.num_params > 3) request.pl = @truncate(state.params[3]);
+                if (state.num_params > 4) request.pb = @truncate(state.params[4]);
+                if (state.num_params > 5) request.pr = @truncate(state.params[5]);
+
+                out.pushAssumeCapacity(.{ .checksum_request = request });
+            } else {
+                warnUnhandledCsi(state, char);
+            }
+        },
+
+        't' => {
+            if (state.num_intermediate_chars == 0) {
+                const op: XtermWinops = @fromBackingInt(paramOr(state, 0, 0));
+                out.pushAssumeCapacity(.{ .xterm_winops = op });
+            } else {
+                warnUnhandledCsi(state, char);
+            }
+        },
+
+        else => {
+            warnUnhandledCsi(state, char);
+        },
     }
+}
+
+/// Render `state` as a readable escape sequence, e.g. `CSI ?1049h`.
+fn dumpSequence(
+    w: *std.Io.Writer,
+    kind: []const u8,
+    state: *const vt.ParserData,
+    final: ?u8,
+) void {
+    w.writeAll(kind) catch return;
+
+    const intermediates = state.intermediate_chars[0..@min(
+        @as(usize, state.num_intermediate_chars),
+        state.intermediate_chars.len,
+    )];
+
+    // Private markers (`<=>?`) belong before the parameters; other
+    // intermediates belong after them.
+    for (intermediates) |c| {
+        if (c >= '<' and c <= '?') w.writeByte(c) catch return;
+    }
+
+    const params = state.params[0..@min(@as(usize, state.num_params), state.params.len)];
+    for (params, 0..) |p, i| {
+        if (i > 0) w.writeByte(';') catch return;
+        w.print("{d}", .{p}) catch return;
+    }
+
+    for (intermediates) |c| {
+        if (c < '<' or c > '?') w.writeByte(c) catch return;
+    }
+
+    if (final) |f| w.writeByte(f) catch return;
+}
+
+fn warnUnhandledCsi(state: *const vt.ParserData, final: u8) void {
+    var buf: [sequence_dump_len]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    dumpSequence(&w, "CSI ", state, final);
+    warn("unhandled sequence: {s}", .{w.buffered()});
+}
+
+fn warnUnhandledEsc(state: *const vt.ParserData, final: u8) void {
+    var buf: [sequence_dump_len]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    dumpSequence(&w, "ESC ", state, final);
+    warn("unhandled sequence: {s}", .{w.buffered()});
+}
+
+fn warnUnhandledDcs(decoder: *Decoder, state: *const vt.ParserData, first_byte: u8) void {
+    if (decoder.in_dcs) return;
+    decoder.in_dcs = true;
+
+    var buf: [sequence_dump_len]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    dumpSequence(&w, "DCS ", state, null);
+    warn("unhandled {s} payload starting with 0x{X:0>2} (payload not logged)", .{
+        w.buffered(),
+        first_byte,
+    });
 }
 
 fn decodeEsc(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
@@ -364,7 +622,7 @@ fn decodeEsc(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
         switch (char) {
             '0' => out.pushAssumeCapacity(.{ .set_charset = .dec_special_graphics }),
             'B' => out.pushAssumeCapacity(.{ .set_charset = .ascii }),
-            else => {},
+            else => warnUnhandledEsc(state, char),
         }
         return;
     }
@@ -378,9 +636,12 @@ fn decodeEsc(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
             out.pushAssumeCapacity(.linefeed);
         },
         'M' => out.pushAssumeCapacity(.reverse_index), // RI
-        else => {},
+        // ST — string terminator. Consumed here after an OSC/OSC-like string.
+        '\\' => {},
+        // '=' (application keypad) and '>' (normal keypad) are ignored for now.
+        '=', '>' => {},
+        else => warnUnhandledEsc(state, char),
     }
-    // '=' (application keypad) and '>' (normal keypad) are ignored for now.
 }
 
 fn decodeExecute(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
@@ -390,7 +651,8 @@ fn decodeExecute(state: *const vt.ParserData, char: u8, out: *ActionQueue) void 
         0x0D => out.pushAssumeCapacity(.carriage_return),
         0x08 => out.pushAssumeCapacity(.backspace),
         0x07 => out.pushAssumeCapacity(.bell),
-        else => {},
+        0x09 => warn("unhandled control character: HT (tab, 0x09)", .{}),
+        else => warn("unhandled control character: 0x{X:0>2}", .{char}),
     }
 }
 
@@ -403,29 +665,55 @@ const OscCmd = enum(u8) {
 };
 
 fn decodeOsc(decoder: *Decoder, out: *ActionQueue) void {
-    if (decoder.osc_len == 0) return;
+    if (decoder.osc_len == 0) {
+        warn("unhandled empty OSC sequence", .{});
+        return;
+    }
+
+    if (decoder.osc_truncated) {
+        warn("OSC sequence truncated at {d} bytes", .{decoder.osc_buffer.len});
+    }
 
     const raw = decoder.osc_buffer[0..decoder.osc_len];
-    const semi_idx = std.mem.indexOfScalar(u8, raw, ';') orelse return;
+    const semi_idx = std.mem.indexOfScalar(u8, raw, ';') orelse {
+        warn("unhandled OSC without ';': {f}", .{std.zig.fmtString(raw)});
+        return;
+    };
 
     const cmd_str = raw[0..semi_idx];
-    const cmd_num = std.fmt.parseInt(u8, cmd_str, 10) catch return;
+    const cmd_num = std.fmt.parseInt(u8, cmd_str, 10) catch {
+        warn("unhandled OSC with non-numeric command: {f}", .{std.zig.fmtString(raw)});
+        return;
+    };
 
     const body = raw[semi_idx + 1 ..];
 
     switch (@as(OscCmd, @fromBackingInt(cmd_num))) {
-        .set_window_and_icon_title,
-        .set_window_title,
-        .set_icon_title,
-        => {
+        .set_window_and_icon_title => {
+            out.pushAssumeCapacity(.{ .set_title = body });
+            out.pushAssumeCapacity(.{ .set_icon_label = body });
+        },
+        .set_window_title => {
             out.pushAssumeCapacity(.{ .set_title = body });
         },
+        .set_icon_title => {
+            out.pushAssumeCapacity(.{ .set_icon_label = body });
+        },
         .conemu => {
-            if (!std.mem.startsWith(u8, body, "4;")) return;
+            if (!std.mem.startsWith(u8, body, "4;")) {
+                warn("unhandled OSC 9 (ConEmu): {f}", .{std.zig.fmtString(body)});
+                return;
+            }
 
             var parts = std.mem.splitScalar(u8, body[2..], ';'); // after "4;"
-            const state_str = parts.next() orelse return;
-            const state_int = std.fmt.parseInt(u3, state_str, 10) catch return;
+            const state_str = parts.next() orelse {
+                warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
+                return;
+            };
+            const state_int = std.fmt.parseInt(u3, state_str, 10) catch {
+                warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
+                return;
+            };
 
             const progress_state: Emulator.ProgressBarState = switch (state_int) {
                 0 => .remove,
@@ -433,7 +721,13 @@ fn decodeOsc(decoder: *Decoder, out: *ActionQueue) void {
                 2 => .@"error",
                 3 => .indeterminate,
                 4 => .pause,
-                else => return,
+                else => {
+                    warn("unhandled ConEmu progress state {d}: {f}", .{
+                        state_int,
+                        std.zig.fmtString(body),
+                    });
+                    return;
+                },
             };
 
             const progress_val: u8 = if (parts.next()) |pct_str|
@@ -446,20 +740,25 @@ fn decodeOsc(decoder: *Decoder, out: *ActionQueue) void {
                 .value = progress_val,
             } });
         },
-        else => {},
+        else => {
+            warn("unhandled OSC {d}: {f}", .{ cmd_num, std.zig.fmtString(body) });
+        },
     }
 }
 
 fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
+    const num_params = @min(@as(usize, state.num_params), state.params.len);
+
     // No params = reset
-    if (state.num_params == 0) {
+    if (num_params == 0) {
         out.pushAssumeCapacity(.reset_style);
         return;
     }
 
+    var unhandled = false;
     var i: usize = 0;
 
-    while (i < state.num_params) : (i += 1) {
+    while (i < num_params) : (i += 1) {
         const p = state.params[i];
 
         switch (p) {
@@ -497,7 +796,7 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
 
             38, 48 => {
                 // 256-color: 38;5;N / 48;5;N
-                if (i + 2 < state.num_params and
+                if (i + 2 < num_params and
                     state.params[i + 1] == 5 and
                     state.params[i + 2] < 256)
                 {
@@ -512,7 +811,7 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
                     i += 2;
                 }
                 // Truecolor: 38;2;R;G;B / 48;2;R;G;B
-                else if (i + 4 < state.num_params and state.params[i + 1] == 2) {
+                else if (i + 4 < num_params and state.params[i + 1] == 2) {
                     const r: u8 = @intCast(@min(state.params[i + 2], 255));
                     const g: u8 = @intCast(@min(state.params[i + 3], 255));
                     const b: u8 = @intCast(@min(state.params[i + 4], 255));
@@ -524,15 +823,20 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
                         out.pushAssumeCapacity(.{ .change_bg = value });
 
                     i += 4;
+                } else {
+                    // Truncated or unknown extended color form.
+                    unhandled = true;
                 }
             },
 
             39 => out.pushAssumeCapacity(.{ .change_fg = null }),
             49 => out.pushAssumeCapacity(.{ .change_bg = null }),
 
-            else => {},
+            else => unhandled = true,
         }
     }
+
+    if (unhandled) warnUnhandledCsi(state, 'm');
 }
 
 fn decodePrint(decoder: *Decoder, char: u8, out: *ActionQueue) void {
@@ -552,6 +856,10 @@ fn decodePrint(decoder: *Decoder, char: u8, out: *ActionQueue) void {
             flushUtf8(decoder, out);
     } else {
         const expected = std.unicode.utf8ByteSequenceLength(decoder.utf8_buffer[0]) catch {
+            log.debug("invalid UTF-8 lead byte 0x{X:0>2} followed by 0x{X:0>2}, emitting U+FFFD", .{
+                decoder.utf8_buffer[0],
+                char,
+            });
             out.pushAssumeCapacity(.{ .print = 0xFFFD }); // stray continuation / invalid lead
             decoder.utf8_len = 0;
             return;
@@ -573,8 +881,14 @@ fn flushUtf8(decoder: *Decoder, out: *ActionQueue) void {
     const expected = std.unicode.utf8ByteSequenceLength(decoder.utf8_buffer[0]) catch 0;
     var codepoint: u21 = 0xFFFD;
 
-    if (decoder.utf8_len == expected)
+    if (decoder.utf8_len == expected) {
         codepoint = std.unicode.utf8Decode(decoder.utf8_buffer[0..expected]) catch 0xFFFD;
+    } else {
+        log.debug("truncated UTF-8 sequence ({d}/{d} bytes), emitting U+FFFD", .{
+            decoder.utf8_len,
+            expected,
+        });
+    }
 
     decoder.utf8_len = 0;
     out.pushAssumeCapacity(.{ .print = codepoint });

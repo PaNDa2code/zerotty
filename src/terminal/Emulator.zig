@@ -75,8 +75,12 @@ title: [256]u8 = undefined,
 title_len: usize = 0,
 title_updated: bool = false,
 
+icon_label: [256]u8 = undefined,
+icon_label_len: usize = 0,
+icon_label_updated: bool = false,
+
 /// some commands needs to write data to the pty like CPR (cursor position report)
-reply_buffer: [64]u8 = undefined,
+reply_buffer: [512]u8 = undefined,
 reply_len: usize = 0,
 
 pub fn takeReply(emulator: *Emulator) []const u8 {

@@ -84,10 +84,7 @@ pub fn setTitle(self: *Window, title: []const u8) !void {
 }
 
 pub fn poll(self: *Window) void {
-    var counter: usize = 0;
-    while (counter < root.EventQueue.limit) : (counter += 1) {
-        c.glfwPollEvents();
-    }
+    c.glfwPollEvents();
 
     var width: c_int = 0;
     var height: c_int = 0;

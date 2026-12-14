@@ -15,8 +15,10 @@ pub fn serialize(grid: *const Grid, writer: *std.Io.Writer) !void {
 
     try writer.writeByte(@intFromBool(grid.wrap_pending));
 
-    try writeUsize(writer, grid.rows.items.len);
-    for (grid.rows.items) |row| {
+    const row_count = grid.rowCount();
+    try writeUsize(writer, row_count);
+    for (0..row_count) |i| {
+        const row = grid.rowAt(i);
         try writeUsize(writer, row.cells.len);
         try writer.writeSliceEndian(root.grid.Cell, row.cells, .little);
         try writer.writeByte(@intFromBool(row.wrapped));
@@ -25,8 +27,7 @@ pub fn serialize(grid: *const Grid, writer: *std.Io.Writer) !void {
 
 pub fn deserialize(grid: *Grid, allocator: std.mem.Allocator, reader: *std.Io.Reader) !void {
     // Start from an empty grid. The caller owns `grid` but may reuse it.
-    for (grid.rows.items) |row| allocator.free(row.cells);
-    grid.rows.clearRetainingCapacity();
+    grid.clear(allocator);
 
     grid.rows_width = try readUsize(reader);
     grid.visable_rows = try readUsize(reader);
@@ -42,10 +43,13 @@ pub fn deserialize(grid: *Grid, allocator: std.mem.Allocator, reader: *std.Io.Re
 
     const row_count = try readUsize(reader);
 
-    errdefer {
-        for (grid.rows.items) |row| allocator.free(row.cells);
-        grid.rows.clearRetainingCapacity();
-    }
+    // Allocate the ring up front. Rows are stored in logical order, so the
+    // head stays at zero.
+    grid.rows = try allocator.alloc(Grid.RowData, row_count);
+    grid.rows_head = 0;
+    grid.rows_len = 0;
+
+    errdefer grid.clear(allocator);
 
     for (0..row_count) |_| {
         const cells_len = try readUsize(reader);
@@ -56,10 +60,11 @@ pub fn deserialize(grid: *Grid, allocator: std.mem.Allocator, reader: *std.Io.Re
         try reader.readSliceEndian(root.grid.Cell, cells, .little);
 
         const wrapped = (try reader.takeByte()) != 0;
-        try grid.rows.append(allocator, .{
+        grid.rows[grid.rows_len] = .{
             .cells = cells,
             .wrapped = wrapped,
-        });
+        };
+        grid.rows_len += 1;
     }
 }
 

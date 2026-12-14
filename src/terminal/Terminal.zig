@@ -111,7 +111,7 @@ pub fn setAltScreen(self: *Terminal, on: bool) !void {
 
         // The window may have been resized while the alternate screen was
         // active. Bring the restored main screen up to date.
-        self.grid.resizeVisable(self.allocator, rows, cols) catch {};
+        try self.grid.resizeVisable(self.allocator, rows, cols);
     }
 }
 
@@ -120,4 +120,39 @@ pub fn deinit(self: *Terminal) void {
     self.grid.deinit(self.allocator);
     if (self.saved_grid) |*saved| saved.deinit(self.allocator);
     self.allocator.destroy(self);
+}
+
+pub fn checksumDecrqcra(
+    self: *const Terminal,
+    decrqcra: vt.DECRQCRA,
+) vt.DECCKSR {
+    const g = &self.grid;
+
+    // 1-based inclusive -> 0-based; 0 means "omitted".
+    const left = decrqcra.pl -| 1;
+    const top = decrqcra.pt -| 1;
+
+    // 0-based exclusive end == 1-based inclusive value.
+    // Omitted (0) -> full width/height.
+    const right = if (decrqcra.pr == 0) g.rows_width else decrqcra.pr;
+    const bottom = if (decrqcra.pb == 0) g.visable_rows else decrqcra.pb;
+
+    var iter = g.iteratorRect(left, top, right, bottom);
+
+    var sum: u16 = 0;
+    while (iter.next()) |item| {
+        sum +%= @as(u16, @truncate(item.cell.unicode));
+
+        const flags = item.cell.flags;
+
+        if (flags.blink) sum +%= 0x04;
+        if (flags.bold) sum +%= 0x08;
+        if (flags.underline) sum +%= 0x10;
+        if (flags.inverse) sum +%= 0x20;
+    }
+
+    return .{
+        .pid = decrqcra.pid,
+        .checksum = 0 -% sum,
+    };
 }

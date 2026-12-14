@@ -6,6 +6,7 @@ const shaders_mod = @import("shaders.zig");
 const profiles_mod = @import("profile.zig");
 const android_mod = @import("android.zig");
 const assets_mod = @import("assets.zig");
+const tests_mod = @import("tests.zig");
 
 const Config = profiles_mod.ResolvedConfig;
 
@@ -164,6 +165,10 @@ pub fn buildAppStep(b: *Build, cfg: Config, check_only: bool) !*Build.Step {
                 // get the final exe in zig-out before running run step
                 run_step.dependOn(install);
                 run_step.dependOn(&exe_run.step);
+            }
+
+            if (b.top_level_steps.get("esctest2") == null) {
+                _ = tests_mod.runEsctest2(b, exe);
             }
 
             return install;

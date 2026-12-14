@@ -7,6 +7,23 @@ const profiles_mod = @import("profile.zig");
 const android_mod = @import("android.zig");
 const assets_mod = @import("assets.zig");
 
+pub fn runEsctest2(b: *Build, exe: *Build.Step.Compile) *Build.Step {
+    const esctest2 = b.dependency("esctest2", .{});
+
+    const run = b.addRunArtifact(exe);
+    run.cwd = esctest2.path("esctest");
+
+    run.addArgs(&.{
+        "--command",
+        \\python3 esctest.py; read -k 1 "?Press any key to close..."
+    });
+
+    const step = b.step("esctest2", "run esctest2 terminal tests");
+    step.dependOn(&run.step);
+
+    return step;
+}
+
 pub fn testAllRunStep(
     b: *Build,
     filters: []const []const u8,

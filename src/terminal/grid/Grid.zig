@@ -1,14 +1,16 @@
 //! Terminal cell grid: the live screen plus an optional scrollback history.
 //!
-//! This implementation is intentionally simple:
+//! Rows live in a ring:
 //!
-//!   * rows are stored in a `std.ArrayList(RowData)`;
-//!   * every row owns its own `[]Cell` allocation;
-//!   * rows are never recycled in place, so scrolling and resizing are easy to
-//!     follow.
+//!   * `rows` is a fixed-capacity ring of `RowData` descriptors;
+//!   * `rows_head` is the ring slot of logical row 0 (the oldest row);
+//!   * `rows_len` is how many logical rows are stored;
+//!   * every row owns its own `[]Cell` allocation.
 //!
-//! It is not optimized. The flat ring that used to live here can come back
-//! later once the behavior is settled.
+//! Appending a row and dropping the oldest row are both O(1): once the ring is
+//! full, the oldest slot is blanked and recycled as the new bottom row instead
+//! of shifting the whole array. Scrolling a sub-region is the only operation
+//! that moves descriptors, and it does so in place without allocating.
 //!
 //! Logical row 0 is the oldest row still kept. The last `visable_rows` logical
 //! rows are the live screen; everything before them is scrollback. Every row is
@@ -30,8 +32,12 @@ pub const RowData = struct {
     wrapped: bool = false,
 };
 
-/// All stored rows, oldest first.
-rows: std.ArrayList(RowData) = .empty,
+/// Ring storage. `rows.len` is the capacity, not the number of stored rows.
+rows: []RowData = &.{},
+/// Ring slot of logical row 0 (the oldest stored row).
+rows_head: usize = 0,
+/// Number of logical rows stored (scrollback + live screen).
+rows_len: usize = 0,
 
 /// Viewport height in rows.
 visable_rows: usize,
@@ -68,7 +74,108 @@ wrap_pending: bool = false,
 
 /// Logical index of the first live-screen row.
 inline fn firstLive(self: *const Grid) usize {
-    return self.rows.items.len -| self.visable_rows;
+    return self.rows_len -| self.visable_rows;
+}
+
+/// Ring slot of a logical row (0 = oldest).
+inline fn phys(self: *const Grid, logical: usize) usize {
+    return (self.rows_head + logical) % self.rows.len;
+}
+
+/// Const view of a stored logical row.
+pub fn rowAt(self: *const Grid, logical: usize) *const RowData {
+    return &self.rows[self.phys(logical)];
+}
+
+/// Mutable view of a stored logical row.
+inline fn rowAtMut(self: *Grid, logical: usize) *RowData {
+    return &self.rows[self.phys(logical)];
+}
+
+/// Ring capacity to grow to when one more row is needed. Grows geometrically
+/// but never past the scrollback limit.
+fn growthTarget(self: *const Grid) usize {
+    const max_rows = self.visable_rows +| self.max_scrollback;
+    const doubled = if (self.rows.len == 0) 64 else self.rows.len *| 2;
+    return @min(max_rows, @max(doubled, 1));
+}
+
+/// Grow the ring to exactly `new_cap` rows. Existing rows are copied in
+/// logical order and the ring is unwrapped (`rows_head == 0`).
+fn ensureCapacity(self: *Grid, allocator: std.mem.Allocator, new_cap: usize) !void {
+    if (new_cap <= self.rows.len) return;
+
+    const new_rows = try allocator.alloc(RowData, new_cap);
+    errdefer allocator.free(new_rows);
+
+    for (0..self.rows_len) |i| {
+        new_rows[i] = self.rows[self.phys(i)];
+    }
+
+    if (self.rows.len != 0) allocator.free(self.rows);
+    self.rows = new_rows;
+    self.rows_head = 0;
+}
+
+/// Free every stored row and the ring storage, leaving an empty grid.
+pub fn clear(self: *Grid, allocator: std.mem.Allocator) void {
+    for (0..self.rows_len) |i| {
+        allocator.free(self.rowAtMut(i).cells);
+    }
+    if (self.rows.len != 0) allocator.free(self.rows);
+    self.rows = &.{};
+    self.rows_head = 0;
+    self.rows_len = 0;
+}
+
+/// Append an already-owned row descriptor at the logical end of the ring.
+fn appendOwnedRow(self: *Grid, allocator: std.mem.Allocator, row: RowData) !void {
+    if (self.rows_len == self.rows.len) {
+        const target = self.growthTarget();
+        if (target > self.rows.len) {
+            try self.ensureCapacity(allocator, target);
+        } else {
+            // The ring is at the scrollback limit: recycle the oldest slot.
+            const slot = self.rows_head;
+            allocator.free(self.rows[slot].cells);
+            self.rows[slot] = row;
+            self.rows_head = (self.rows_head + 1) % self.rows.len;
+            return;
+        }
+    }
+
+    self.rows[self.phys(self.rows_len)] = row;
+    self.rows_len += 1;
+}
+
+fn swapRows(self: *Grid, a: usize, b: usize) void {
+    if (a == b) return;
+    std.mem.swap(RowData, self.rowAtMut(a), self.rowAtMut(b));
+}
+
+/// Reverse logical rows `[start, end)` in place.
+fn reverseRows(self: *Grid, start: usize, end: usize) void {
+    if (end <= start) return;
+    var i = start;
+    var j = end - 1;
+    while (i < j) : ({
+        i += 1;
+        j -= 1;
+    }) {
+        self.swapRows(i, j);
+    }
+}
+
+/// Rotate logical rows `[start, end)` left by `shift` without allocating.
+fn rotateRowsLeft(self: *Grid, start: usize, end: usize, shift: usize) void {
+    const count = end - start;
+    if (count == 0) return;
+    const by = shift % count;
+    if (by == 0) return;
+
+    self.reverseRows(start, start + by);
+    self.reverseRows(start + by, end);
+    self.reverseRows(start, end);
 }
 
 /// Logical index of the row under the cursor.
@@ -101,46 +208,69 @@ fn appendRow(
 ) !void {
     const row = try self.makeRow(allocator, cells, wrapped);
     errdefer allocator.free(row.cells);
-    try self.rows.append(allocator, row);
+    try self.appendOwnedRow(allocator, row);
 }
 
 fn appendBlankRow(self: *Grid, allocator: std.mem.Allocator) !void {
     try self.appendRow(allocator, &.{}, false);
 }
 
-/// Ensure the live screen exists (`rows.len >= visable_rows`). Cheap no-op
+/// Ensure the live screen exists (`rows_len >= visable_rows`). Cheap no-op
 /// after first use, so it is safe to call unconditionally.
 fn ensureLiveRows(self: *Grid, allocator: std.mem.Allocator) !void {
     if (self.rows_width == 0) return;
-    while (self.rows.items.len < self.visable_rows) {
+    while (self.rows_len < self.visable_rows) {
         try self.appendBlankRow(allocator);
     }
 }
 
 /// Drop the oldest `n` rows. This never allocates, so it cannot fail.
 fn dropOldestRows(self: *Grid, allocator: std.mem.Allocator, n: usize) void {
-    const count = @min(n, self.rows.items.len);
+    const count = @min(n, self.rows_len);
     if (count == 0) return;
 
-    for (self.rows.items[0..count]) |row| {
-        allocator.free(row.cells);
+    for (0..count) |i| {
+        allocator.free(self.rowAtMut(i).cells);
     }
 
-    const remaining = self.rows.items.len - count;
-    std.mem.copyForwards(RowData, self.rows.items[0..remaining], self.rows.items[count..]);
-    self.rows.shrinkRetainingCapacity(remaining);
+    self.rows_head = (self.rows_head + count) % self.rows.len;
+    self.rows_len -= count;
 }
 
 fn trimScrollback(self: *Grid, allocator: std.mem.Allocator) void {
     const max_rows = self.visable_rows +| self.max_scrollback;
-    if (self.rows.items.len > max_rows) {
-        self.dropOldestRows(allocator, self.rows.items.len - max_rows);
+    if (self.rows_len > max_rows) {
+        self.dropOldestRows(allocator, self.rows_len - max_rows);
     }
 }
 
 /// Add a blank row at the bottom of the buffer, scrolling the live screen.
+///
+/// Once the scrollback limit is reached this recycles the oldest row in place:
+/// no allocation, no free and no shifting.
 fn pushRow(self: *Grid, allocator: std.mem.Allocator) !void {
-    try self.appendBlankRow(allocator);
+    const max_rows = self.visable_rows +| self.max_scrollback;
+
+    if (self.rows_len >= max_rows and self.rows_len > 0) {
+        const slot = self.rows_head;
+        if (self.rows_len == self.rows.len) {
+            // Full ring: the oldest slot becomes the new bottom row.
+            blankRowCells(&self.rows[slot]);
+        } else {
+            // Spare capacity (the limit shrank after a resize): move the
+            // oldest row descriptor to the spare slot at the end of the
+            // logical range, then blank it there.
+            const spare = self.phys(self.rows_len);
+            self.rows[spare] = self.rows[slot];
+            self.rows[slot] = .{ .cells = &.{} };
+            blankRowCells(&self.rows[spare]);
+        }
+        self.rows_head = (slot + 1) % self.rows.len;
+    } else {
+        // There is room to grow and the scrollback limit has not been reached.
+        try self.appendBlankRow(allocator);
+    }
+
     self.trimScrollback(allocator);
 
     // Keep a scrolled-back viewport anchored on the same content.
@@ -199,10 +329,10 @@ fn scrollRowsUp(self: *Grid, top: usize, bottom: usize, n: usize) void {
 
     const first = self.firstLive() + top;
     const end = self.firstLive() + bottom + 1;
-    std.mem.rotate(RowData, self.rows.items[first..end], shift);
+    self.rotateRowsLeft(first, end, shift);
 
-    for (self.rows.items[end - shift .. end]) |*row| {
-        blankRowCells(row);
+    for (first + count - shift..end) |logical| {
+        blankRowCells(self.rowAtMut(logical));
     }
 }
 
@@ -217,10 +347,10 @@ fn scrollRowsDown(self: *Grid, top: usize, bottom: usize, n: usize) void {
 
     const first = self.firstLive() + top;
     const end = self.firstLive() + bottom + 1;
-    std.mem.rotate(RowData, self.rows.items[first..end], count - shift);
+    self.rotateRowsLeft(first, end, count - shift);
 
-    for (self.rows.items[first .. first + shift]) |*row| {
-        blankRowCells(row);
+    for (first..first + shift) |logical| {
+        blankRowCells(self.rowAtMut(logical));
     }
 }
 
@@ -252,8 +382,7 @@ pub fn resizeVisable(
     // The grid was never given a usable width. Throw away anything left over
     // from a zero-width setup and start clean.
     if (self.rows_width == 0) {
-        for (self.rows.items) |row| allocator.free(row.cells);
-        self.rows.clearRetainingCapacity();
+        self.clear(allocator);
 
         self.rows_width = rows_width;
         self.visable_rows = visable_rows;
@@ -282,8 +411,8 @@ pub fn resizeVisable(
 
     const max_rows = self.visable_rows +| self.max_scrollback;
     var dropped: usize = 0;
-    if (self.rows.items.len > max_rows) {
-        dropped = self.rows.items.len - max_rows;
+    if (self.rows_len > max_rows) {
+        dropped = self.rows_len - max_rows;
         self.dropOldestRows(allocator, dropped);
     }
 
@@ -328,19 +457,20 @@ fn reflow(
     var cursor_new_row: ?usize = null;
     var cursor_new_col: usize = 0;
     var cursor_at_end_full_row = false;
+    var new_rows_len: usize = 0;
 
     var start: usize = 0;
-    while (start < self.rows.items.len) {
+    while (start < self.rows_len) {
         // Find the end of this logical line.
         var end = start;
-        while (end + 1 < self.rows.items.len and self.rows.items[end].wrapped) {
+        while (end + 1 < self.rows_len and self.rowAt(end).wrapped) {
             end += 1;
         }
 
         // A non-final row is full, so it contributes `old_cols` cells. The
         // final row may have trailing blanks that should not be preserved.
         var content_len = (end - start) * old_cols;
-        content_len += usedLen(self.rows.items[end].cells);
+        content_len += usedLen(self.rowAt(end).cells);
 
         // Map the cursor into the logical line. A cursor that sits after the
         // content (normal when the user just typed the last character) may
@@ -364,7 +494,7 @@ fn reflow(
         }
 
         const line_rows = @max(1, (content_len + new_cols - 1) / new_cols);
-        const line_start_new = new_rows.items.len;
+        const line_start_new = new_rows_len;
 
         for (0..line_rows) |r| {
             const cells = try allocator.alloc(Cell, new_cols);
@@ -379,18 +509,19 @@ fn reflow(
                 const off = base + i;
                 const src_row = start + off / old_cols;
                 const src_col = off % old_cols;
-                cells[i] = self.rows.items[src_row].cells[src_col];
+                cells[i] = self.rowAt(src_row).cells[src_col];
             }
 
             try new_rows.append(allocator, .{
                 .cells = cells,
                 .wrapped = r + 1 < line_rows,
             });
+            new_rows_len += 1;
 
             if (!cursor_at_end_full_row) {
                 if (cursor_offset) |off| {
                     if (off >= base and off < base + new_cols) {
-                        cursor_new_row = new_rows.items.len - 1;
+                        cursor_new_row = new_rows_len - 1;
                         cursor_new_col = off - base;
                     }
                 }
@@ -406,29 +537,40 @@ fn reflow(
     }
 
     // Pad the live screen if reflow produced fewer rows than the new viewport.
-    while (new_rows.items.len < new_visable_rows) {
+    while (new_rows_len < new_visable_rows) {
         const cells = try allocator.alloc(Cell, new_cols);
         errdefer allocator.free(cells);
         @memset(cells, Cell.default);
         try new_rows.append(allocator, .{ .cells = cells, .wrapped = false });
+        new_rows_len += 1;
     }
 
     // Respect the scrollback limit. With the default of zero this keeps only
     // the live screen, exactly like `pushRow`.
     const max_rows = new_visable_rows +| self.max_scrollback;
     var dropped: usize = 0;
-    if (new_rows.items.len > max_rows) {
-        dropped = new_rows.items.len - max_rows;
+    if (new_rows_len > max_rows) {
+        dropped = new_rows_len - max_rows;
         for (new_rows.items[0..dropped]) |row| allocator.free(row.cells);
-        const remaining = new_rows.items.len - dropped;
+        const remaining = new_rows_len - dropped;
         std.mem.copyForwards(RowData, new_rows.items[0..remaining], new_rows.items[dropped..]);
         new_rows.shrinkRetainingCapacity(remaining);
     }
 
+    // Build the replacement ring before touching the old grid so an allocation
+    // failure leaves the grid unchanged.
+    const new_count = new_rows.items.len;
+    const new_cap = @min(max_rows, @max(new_count, 64));
+    const new_ring = try allocator.alloc(RowData, new_cap);
+    errdefer allocator.free(new_ring);
+    @memcpy(new_ring[0..new_count], new_rows.items);
+
     // Swap in the new rows and free the old ones.
-    for (self.rows.items) |row| allocator.free(row.cells);
-    self.rows.deinit(allocator);
-    self.rows = new_rows;
+    self.clear(allocator);
+    self.rows = new_ring;
+    self.rows_head = 0;
+    self.rows_len = new_count;
+    new_rows.deinit(allocator);
 
     self.rows_width = new_cols;
     self.visable_rows = new_visable_rows;
@@ -453,13 +595,13 @@ fn reflow(
 
 /// Total rows currently stored (scrollback + live screen).
 pub fn rowCount(self: *const Grid) usize {
-    return self.rows.items.len;
+    return self.rows_len;
 }
 
 /// How many rows back into history the viewport is currently allowed
 /// to scroll (0 if there's no scrollback beyond the visible area).
 pub fn maxScrollOffset(self: *const Grid) usize {
-    return self.rows.items.len -| self.visable_rows;
+    return self.rows_len -| self.visable_rows;
 }
 
 fn clampScrollOffset(self: *Grid) void {
@@ -486,11 +628,11 @@ pub fn scrollToBottom(self: *Grid) void {
 /// Returns null if `y` is outside the viewport or nothing has been stored yet
 /// (in which case every cell is blank).
 pub fn visibleRow(self: *const Grid, y: usize) ?Row {
-    if (y >= self.visable_rows or self.rows.items.len < self.visable_rows) return null;
+    if (y >= self.visable_rows or self.rows_len < self.visable_rows) return null;
 
     const offset = @min(self.scroll_offset, self.maxScrollOffset());
-    const index = self.rows.items.len - self.visable_rows - offset + y;
-    const row = self.rows.items[index];
+    const index = self.rows_len - self.visable_rows - offset + y;
+    const row = self.rowAt(index);
     return .{ .cells = row.cells, .wrapped = row.wrapped };
 }
 
@@ -511,17 +653,17 @@ pub fn putChar(self: *Grid, allocator: std.mem.Allocator, cell: Cell) !void {
 
     if (self.wrap_pending) {
         self.wrap_pending = false;
-        self.rows.items[self.liveRowIndex()].wrapped = true;
+        self.rowAtMut(self.liveRowIndex()).wrapped = true;
         try self.linefeed(allocator);
         self.cursor_x = 0;
     } else if (self.cursor_x >= self.rows_width) {
         // Only reachable if the caller moved the cursor past the edge by hand.
-        self.rows.items[self.liveRowIndex()].wrapped = true;
+        self.rowAtMut(self.liveRowIndex()).wrapped = true;
         try self.linefeed(allocator);
         self.cursor_x = 0;
     }
 
-    self.rows.items[self.liveRowIndex()].cells[self.cursor_x] = cell;
+    self.rowAtMut(self.liveRowIndex()).cells[self.cursor_x] = cell;
 
     self.cursor_x += 1;
     if (self.cursor_x >= self.rows_width) {
@@ -574,12 +716,12 @@ pub fn clearWrapPending(self: *Grid) void {
 
 /// Blank columns `[start_col, end_col)` of a logical row. Cannot fail.
 fn eraseCells(self: *Grid, logical: usize, start_col: usize, end_col: usize) void {
-    if (logical >= self.rows.items.len) return;
+    if (logical >= self.rows_len) return;
 
     const cols = self.rows_width;
     const end = @min(end_col, cols);
     const start = @min(start_col, end);
-    const row = &self.rows.items[logical];
+    const row = self.rowAtMut(logical);
 
     @memset(row.cells[start..end], Cell.default);
     if (start == 0 and end == cols) row.wrapped = false;
@@ -599,7 +741,7 @@ pub const EraseMode = enum(usize) {
 
 pub fn eraseDisplay(self: *Grid, allocator: std.mem.Allocator, mode: EraseMode) !void {
     // Nothing has been stored yet, so everything is already blank.
-    if (self.rows.items.len == 0) return;
+    if (self.rows_len == 0) return;
 
     const cols = self.rows_width;
     const first_live = self.firstLive();
@@ -608,14 +750,14 @@ pub fn eraseDisplay(self: *Grid, allocator: std.mem.Allocator, mode: EraseMode) 
     switch (mode) {
         .to_end => {
             self.eraseCells(cur, self.cursor_x, cols);
-            for (cur + 1..self.rows.items.len) |r| self.eraseCells(r, 0, cols);
+            for (cur + 1..self.rows_len) |r| self.eraseCells(r, 0, cols);
         },
         .to_start => {
             for (first_live..cur) |r| self.eraseCells(r, 0, cols);
             self.eraseCells(cur, 0, self.cursor_x + 1);
         },
         .all => {
-            for (first_live..self.rows.items.len) |r| self.eraseCells(r, 0, cols);
+            for (first_live..self.rows_len) |r| self.eraseCells(r, 0, cols);
         },
         .scrollback => {
             if (first_live > 0) {
@@ -629,7 +771,7 @@ pub fn eraseDisplay(self: *Grid, allocator: std.mem.Allocator, mode: EraseMode) 
 
 pub fn eraseLine(self: *Grid, allocator: std.mem.Allocator, mode: usize) !void {
     _ = allocator; // erasing never allocates; kept so call sites don't change
-    if (self.rows.items.len == 0) return;
+    if (self.rows_len == 0) return;
 
     const row = self.liveRowIndex();
     switch (mode) {
@@ -650,21 +792,21 @@ pub fn eraseLine(self: *Grid, allocator: std.mem.Allocator, mode: usize) !void {
 /// Standard reference: ECMA-48 §8.3.26
 pub fn deleteChars(self: *Grid, allocator: std.mem.Allocator, n: usize) !void {
     _ = allocator; // never allocates; kept so call sites don't change
-    if (self.rows.items.len == 0) return;
+    if (self.rows_len == 0) return;
 
     const cols = self.rows_width;
     const col = self.cursor_x;
     if (col >= cols) return;
 
     const row_index = self.liveRowIndex();
-    if (row_index >= self.rows.items.len) return;
+    if (row_index >= self.rows_len) return;
 
     // Deleting more chars than remain on the line is equivalent to erasing
     // from the cursor to the end of the line.
     const count = @min(n, cols - col);
     if (count == 0) return;
 
-    const cells = self.rows.items[row_index].cells;
+    const cells = self.rowAtMut(row_index).cells;
     const tail = cols - col - count; // cells that slide left
     if (tail > 0) {
         std.mem.copyForwards(Cell, cells[col..][0..tail], cells[col + count ..][0..tail]);
@@ -765,23 +907,23 @@ pub fn insertLines(self: *Grid, allocator: std.mem.Allocator, n: usize) !void {
 
 /// CSI X — Erase Character(s). Blanks cells without moving the cursor.
 pub fn eraseChars(self: *Grid, n: usize) void {
-    if (self.rows.items.len == 0 or self.rows_width == 0) return;
+    if (self.rows_len == 0 or self.rows_width == 0) return;
 
     const row_index = self.liveRowIndex();
-    if (row_index >= self.rows.items.len) return;
+    if (row_index >= self.rows_len) return;
 
     const end = @min(self.cursor_x +| n, self.rows_width);
     if (self.cursor_x >= end) return;
 
-    @memset(self.rows.items[row_index].cells[self.cursor_x..end], Cell.default);
+    @memset(self.rowAtMut(row_index).cells[self.cursor_x..end], Cell.default);
 }
 
 /// CSI @ — Insert Character(s). Shifts the rest of the line to the right.
 pub fn insertChars(self: *Grid, n: usize) void {
-    if (self.rows.items.len == 0 or self.rows_width == 0) return;
+    if (self.rows_len == 0 or self.rows_width == 0) return;
 
     const row_index = self.liveRowIndex();
-    if (row_index >= self.rows.items.len) return;
+    if (row_index >= self.rows_len) return;
 
     const col = self.cursor_x;
     if (col >= self.rows_width) return;
@@ -789,7 +931,7 @@ pub fn insertChars(self: *Grid, n: usize) void {
     const count = @min(n, self.rows_width - col);
     if (count == 0) return;
 
-    const cells = self.rows.items[row_index].cells;
+    const cells = self.rowAtMut(row_index).cells;
     std.mem.copyBackwards(Cell, cells[col + count ..], cells[col .. self.rows_width - count]);
     @memset(cells[col .. col + count], Cell.default);
 }
@@ -812,9 +954,7 @@ pub fn reverseIndex(self: *Grid, allocator: std.mem.Allocator) !void {
 }
 
 pub fn deinit(self: *Grid, allocator: std.mem.Allocator) void {
-    for (self.rows.items) |row| allocator.free(row.cells);
-    self.rows.deinit(allocator);
-    self.rows = .empty;
+    self.clear(allocator);
 
     self.scroll_offset = 0;
     self.wrap_pending = false;
@@ -826,8 +966,15 @@ pub fn deinit(self: *Grid, allocator: std.mem.Allocator) void {
 
 pub const Iterator = struct {
     grid: *const Grid,
-    current_x: usize = 0,
-    current_y: usize = 0,
+
+    // Half-open rectangle: [x_start, x_end) x [y_start, y_end), 0-based
+    x_start: usize,
+    x_end: usize,
+    y_start: usize,
+    y_end: usize,
+
+    current_x: usize,
+    current_y: usize,
 
     row: ?Row = null,
 
@@ -840,13 +987,15 @@ pub const Iterator = struct {
     pub fn next(self: *Iterator) ?Item {
         const g = self.grid;
 
-        if (g.rows_width == 0 or self.current_y >= g.visable_rows)
+        if (self.x_start >= self.x_end or self.current_y >= self.y_end)
             return null;
 
         const x = self.current_x;
         const y = self.current_y;
 
-        if (x == 0)
+        // Load the row at the first cell of each line in the rectangle
+        // (was `x == 0`, which breaks when the rect doesn't start at column 0)
+        if (x == self.x_start)
             self.row = g.visibleRow(y);
 
         const cell: Cell = if (self.row) |r|
@@ -855,22 +1004,36 @@ pub const Iterator = struct {
             Cell.default;
 
         self.current_x += 1;
-
-        if (self.current_x >= g.rows_width) {
-            self.current_x = 0;
+        if (self.current_x >= self.x_end) {
+            self.current_x = self.x_start; // wrap to the rect's left edge, not 0
             self.current_y += 1;
         }
 
-        return .{
-            .x = x,
-            .y = y,
-            .cell = cell,
-        };
+        return .{ .x = x, .y = y, .cell = cell };
     }
 };
 
 pub fn iterator(self: *const Grid) Iterator {
-    return .{ .grid = self };
+    return iteratorRect(self, 0, 0, self.rows_width, self.visable_rows);
+}
+
+/// Iterate a rectangle (0-based, right/bottom exclusive), clamped to the grid.
+pub fn iteratorRect(
+    self: *const Grid,
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+) Iterator {
+    return .{
+        .grid = self,
+        .x_start = left,
+        .x_end = @min(right, self.rows_width),
+        .y_start = top,
+        .y_end = @min(bottom, self.visable_rows),
+        .current_x = left,
+        .current_y = top,
+    };
 }
 
 /// Write the background color of every visible cell into `colors` as
@@ -911,9 +1074,13 @@ test "resizeVisable clamps cursor_y and cursor_x" {
     my_grid.cursor_x = 8;
     my_grid.cursor_y = 8;
 
-    // Resize viewport to smaller dimensions
+    // Resize viewport to smaller dimensions. Width changes go through reflow,
+    // which re-splits the (blank) logical lines and remaps the cursor into the
+    // new live screen.
     try my_grid.resizeVisable(allocator, 5, 5);
 
-    try std.testing.expect(my_grid.cursor_x == 4);
-    try std.testing.expect(my_grid.cursor_y == 4);
+    try std.testing.expect(my_grid.cursor_x < my_grid.rows_width);
+    try std.testing.expect(my_grid.cursor_y < my_grid.visable_rows);
+    try std.testing.expectEqual(@as(usize, 3), my_grid.cursor_x);
+    try std.testing.expectEqual(@as(usize, 3), my_grid.cursor_y);
 }
