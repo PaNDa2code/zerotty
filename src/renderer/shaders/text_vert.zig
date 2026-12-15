@@ -34,10 +34,10 @@ const fg_color = @extern(*addrspace(.input) const @Vector(4, f32), .{
     .decoration = .{ .location = 2 },
 });
 
-const bg_color = @extern(*addrspace(.input) const @Vector(4, f32), .{
-    .name = "bg_color",
-    .decoration = .{ .location = 3 },
-});
+// const bg_color = @extern(*addrspace(.input) const @Vector(4, f32), .{
+//     .name = "bg_color",
+//     .decoration = .{ .location = 3 },
+// });
 
 // Vertex output
 const f_texture_index = @extern(*addrspace(.output) u32, .{
@@ -55,17 +55,17 @@ const f_fg_color = @extern(*addrspace(.output) @Vector(4, f32), .{
     .decoration = .{ .location = 2 },
 });
 
-const f_bg_color = @extern(*addrspace(.output) @Vector(4, f32), .{
-    .name = "f_bg_color",
-    .decoration = .{ .location = 3 },
-});
+// const f_bg_color = @extern(*addrspace(.output) @Vector(4, f32), .{
+//     .name = "f_bg_color",
+//     .decoration = .{ .location = 3 },
+// });
 
 export fn main() callconv(.spirv_vertex) void {
     const vertex_index = std.spirv.vertex_index;
 
     const quad_position = @Vector(2, f32){
-        @floatFromInt((@as(u32, 14) >> @truncate(vertex_index)) & 1),
-        @floatFromInt((@as(u32, 28) >> @truncate(vertex_index)) & 1),
+        @floatFromInt(vertex_index & 1),
+        @floatFromInt(vertex_index >> 1),
     };
 
     const lo = p_glyph_entry.*[0];
@@ -102,5 +102,5 @@ export fn main() callconv(.spirv_vertex) void {
     f_texture_index.* = atlas_id;
     f_texture_coords.* = (glyph_pos + quad_position * glyph_size) * ubo.inv_atlas_size;
     f_fg_color.* = fg_color.*;
-    f_bg_color.* = bg_color.*;
+    // f_bg_color.* = bg_color.*;
 }

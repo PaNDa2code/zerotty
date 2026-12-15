@@ -79,7 +79,7 @@ pub const Builder = struct {
             .vertex_bindings = .empty,
             .vertex_attributes = .empty,
             .input_assembly = .{
-                .topology = .triangle_list,
+                .topology = .triangle_strip,
                 .primitive_restart_enable = .false,
             },
             .rasterizer = .{

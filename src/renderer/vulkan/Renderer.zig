@@ -330,7 +330,7 @@ fn endFrame(self: *Renderer) !void {
                     0,
                 );
 
-                try frame.main_cmd.draw(6, self.instance_count, 0, 0);
+                try frame.main_cmd.draw(4, self.instance_count, 0, 0);
             }
 
             try frame.main_cmd.endRenderPass();
