@@ -3,6 +3,7 @@ const vt = @import("vtparse");
 const Terminal = @import("Terminal.zig");
 const Emulator = @import("Emulator.zig");
 const zerotty = @import("zerotty");
+const build_options = @import("build_options");
 const color = zerotty.terminal.color;
 const log = std.log.scoped(.vt);
 
@@ -109,6 +110,11 @@ pub const Action = union(enum) {
     checksum_request: DECRQCRA,
     xterm_winops: XtermWinops,
 
+    /// DA1 (`CSI c` / `CSI 0 c`): host asks what kind of terminal this is.
+    device_attributes,
+    /// XTVERSION (`CSI > 0 q`): host asks for the terminal name and version.
+    xtversion,
+
     pub fn format(
         self: Action,
         writer: *std.Io.Writer,
@@ -156,12 +162,10 @@ const trace_print = false;
 /// Longest escape sequence that is reconstructed for `log.warn` messages.
 const sequence_dump_len = 64;
 
-/// Emit a warning for every escape sequence this decoder does not implement.
-/// Flip to `false` once the coverage gaps have been found and the log is too
-/// noisy to be useful.
 const warn_unhandled = true;
 
-/// `log.warn`, but removable at compile time via `warn_unhandled`.
+const xtversion_string = "zerotty(" ++ build_options.version ++ ")";
+
 inline fn warn(comptime format: []const u8, args: anytype) void {
     if (comptime warn_unhandled) log.warn(format, args);
 }
@@ -260,15 +264,7 @@ pub fn apply(terminal: *Terminal, action: Action) void {
         .delete_chars => |n| terminal.grid.deleteChars(terminal.allocator, n) catch unreachable,
         .insert_chars => |n| terminal.grid.insertChars(n),
 
-        .set_scroll_region => |region| {
-            const max = terminal.grid.visable_rows -| 1;
-            const top = @min(@as(usize, region.top) -| 1, max);
-            const bottom = if (region.bottom == 0)
-                max
-            else
-                @min(@as(usize, region.bottom) - 1, max);
-            terminal.grid.setScrollRegion(top, bottom);
-        },
+        .set_scroll_region => |region| applyScrollRegion(terminal, region.top, region.bottom),
         .insert_lines => |n| terminal.grid.insertLines(terminal.allocator, n) catch unreachable,
         .delete_lines => |n| terminal.grid.deleteLines(terminal.allocator, n) catch unreachable,
         .scroll_up => |n| terminal.grid.scrollRegionUp(terminal.allocator, n) catch unreachable,
@@ -280,15 +276,7 @@ pub fn apply(terminal: *Terminal, action: Action) void {
             .wrap_pending = terminal.grid.wrap_pending,
             .style = terminal.emulator.current_style,
         },
-        .restore_cursor => {
-            if (terminal.emulator.saved_cursor) |saved| {
-                terminal.grid.cursor_x = @min(saved.x, terminal.grid.rows_width -| 1);
-                terminal.grid.cursor_y = @min(saved.y, terminal.grid.visable_rows -| 1);
-                terminal.grid.wrap_pending = saved.wrap_pending and
-                    terminal.grid.cursor_x == (terminal.grid.rows_width -| 1);
-                terminal.emulator.current_style = saved.style;
-            }
-        },
+        .restore_cursor => applyRestoreCursor(terminal),
         .reverse_index => terminal.grid.reverseIndex(terminal.allocator) catch unreachable,
         .set_alt_screen => |on| terminal.setAltScreen(on) catch unreachable,
 
@@ -297,14 +285,7 @@ pub fn apply(terminal: *Terminal, action: Action) void {
         .change_bg => |value| terminal.emulator.current_style.bg_color =
             resolveColor(terminal, value, terminal.emulator.default_style.bg_color),
 
-        .set_attrs => |attrs| {
-            const flags_info = @typeInfo(color.ansi.Flags).@"struct";
-            inline for (flags_info.field_names, flags_info.field_types) |field_name, field_type| {
-                if (field_type == bool and @field(attrs.to_set, field_name)) {
-                    @field(terminal.emulator.current_style.flags, field_name) = attrs.on;
-                }
-            }
-        },
+        .set_attrs => |attrs| applyAttrs(terminal, attrs.to_set, attrs.on),
         .reset_style => terminal.emulator.current_style = terminal.emulator.default_style,
 
         .set_progress => |progress| {
@@ -314,33 +295,21 @@ pub fn apply(terminal: *Terminal, action: Action) void {
         },
 
         .set_title => |title| {
-            const to_copy = @min(terminal.emulator.title.len, title.len);
-            @memcpy(terminal.emulator.title[0..to_copy], title[0..to_copy]);
-            terminal.emulator.title_len = to_copy;
+            terminal.emulator.title_len = copyBounded(&terminal.emulator.title, title);
             terminal.emulator.title_updated = true;
         },
 
         .set_icon_label => |label| {
-            const to_copy = @min(terminal.emulator.icon_label.len, label.len);
-            @memcpy(terminal.emulator.icon_label[0..to_copy], label[0..to_copy]);
-            terminal.emulator.icon_label_len = to_copy;
+            terminal.emulator.icon_label_len = copyBounded(&terminal.emulator.icon_label, label);
             terminal.emulator.icon_label_updated = true;
         },
 
         .set_charset => |charset| terminal.decoder.charset = charset,
-
-        .set_cursor_style => |cursor_style| {
-            terminal.emulator.cursor_style = cursor_style;
-        },
-
-        .set_cursor_visible => |cursor_visable| {
-            terminal.emulator.cursor_visible = cursor_visable;
-        },
+        .set_cursor_style => |cursor_style| terminal.emulator.cursor_style = cursor_style,
+        .set_cursor_visible => |visible| terminal.emulator.cursor_visible = visible,
 
         .linefeed => terminal.grid.linefeed(terminal.allocator) catch unreachable,
-
         .carriage_return => terminal.grid.carriageReturn(),
-
         .backspace => backspace(terminal),
 
         .bell => {
@@ -348,76 +317,104 @@ pub fn apply(terminal: *Terminal, action: Action) void {
                 callback(terminal.emulator.bell_action_data);
         },
 
-        .cursor_pos_report => |request| {
-            const row = @min(terminal.grid.cursor_y + 1, terminal.grid.visable_rows);
-            const col = @min(terminal.grid.cursor_x + 1, terminal.grid.rows_width);
+        .cursor_pos_report => |request| applyCursorPosReport(terminal, request.extended),
+        .checksum_request => |decrqcra| applyChecksumRequest(terminal, decrqcra),
+        .xterm_winops => |op| applyXtermWinops(terminal, op),
 
-            const buffer = terminal.emulator.reply_buffer[terminal.emulator.reply_len..];
-            const reply = std.fmt.bufPrint(buffer, "\x1b[{s}{d};{d}R", .{
-                if (request.extended) "?" else "",
-                row,
-                col,
-            }) catch return;
+        .device_attributes => applyDeviceAttributes(terminal),
+        .xtversion => applyXtVersion(terminal),
+    }
+}
 
-            log.debug("reply CPR {f}", .{std.zig.fmtString(reply)});
-            terminal.emulator.reply_len += reply.len;
+fn applyScrollRegion(terminal: *Terminal, top: u16, bottom: u16) void {
+    const max = terminal.grid.visable_rows -| 1;
+    const clamped_top = @min(@as(usize, top) -| 1, max);
+    const clamped_bottom = if (bottom == 0)
+        max
+    else
+        @min(@as(usize, bottom) - 1, max);
+    terminal.grid.setScrollRegion(clamped_top, clamped_bottom);
+}
+
+fn applyRestoreCursor(terminal: *Terminal) void {
+    const saved = terminal.emulator.saved_cursor orelse return;
+    terminal.grid.cursor_x = @min(saved.x, terminal.grid.rows_width -| 1);
+    terminal.grid.cursor_y = @min(saved.y, terminal.grid.visable_rows -| 1);
+    terminal.grid.wrap_pending = saved.wrap_pending and
+        terminal.grid.cursor_x == (terminal.grid.rows_width -| 1);
+    terminal.emulator.current_style = saved.style;
+}
+
+fn applyAttrs(terminal: *Terminal, to_set: color.ansi.Flags, on: bool) void {
+    const flags_info = @typeInfo(color.ansi.Flags).@"struct";
+    inline for (flags_info.field_names, flags_info.field_types) |field_name, field_type| {
+        if (field_type == bool and @field(to_set, field_name)) {
+            @field(terminal.emulator.current_style.flags, field_name) = on;
+        }
+    }
+}
+
+fn applyCursorPosReport(terminal: *Terminal, extended: bool) void {
+    const row = @min(terminal.grid.cursor_y + 1, terminal.grid.visable_rows);
+    const col = @min(terminal.grid.cursor_x + 1, terminal.grid.rows_width);
+
+    const reply = terminal.emulator.printReply("\x1b[{s}{d};{d}R", .{
+        if (extended) "?" else "",
+        row,
+        col,
+    }) orelse return;
+
+    log.debug("reply CPR {f}", .{std.zig.fmtString(reply)});
+}
+
+fn applyDeviceAttributes(terminal: *Terminal) void {
+    // 62 = VT220-class terminal, 22 = ANSI color.
+    const reply = terminal.emulator.printReply("\x1b[?62;22c", .{}) orelse return;
+    log.debug("reply DA1 {f}", .{std.zig.fmtString(reply)});
+}
+
+fn applyXtVersion(terminal: *Terminal) void {
+    const reply = terminal.emulator.printReply("\x1bP>|{s}\x1b\\", .{xtversion_string}) orelse return;
+    log.debug("reply XTVERSION {f}", .{std.zig.fmtString(reply)});
+}
+
+fn applyChecksumRequest(terminal: *Terminal, decrqcra: DECRQCRA) void {
+    const deccksr = terminal.checksumDecrqcra(decrqcra);
+
+    const reply = terminal.emulator.printReply(
+        "\x1bP{d}!~{X:04}\x1b\\",
+        .{ deccksr.pid, deccksr.checksum },
+    ) orelse return;
+
+    log.debug("reply DECCKSR {f}", .{std.zig.fmtString(reply)});
+}
+
+fn applyXtermWinops(terminal: *Terminal, op: XtermWinops) void {
+    switch (op) {
+        .text_area_size_in_pixels => {},
+
+        .text_area_size_in_chars,
+        .screen_size_in_chars,
+        => {
+            _ = terminal.emulator.printReply("\x1b[8;{d};{d}t", .{
+                terminal.grid.visable_rows,
+                terminal.grid.rows_width,
+            }) orelse return;
         },
 
-        .checksum_request => |decrqcra| {
-            const deccksr = terminal.checksumDecrqcra(decrqcra);
-
-            const buffer = terminal.emulator.reply_buffer[terminal.emulator.reply_len..];
-
-            const reply = std.fmt.bufPrint(
-                buffer,
-                "\x1bP{d}!~{X:04}\x1b\\",
-                .{ deccksr.pid, deccksr.checksum },
-            ) catch return;
-
-            log.debug("reply DECCKSR {f}", .{std.zig.fmtString(reply)});
-            terminal.emulator.reply_len += reply.len;
+        .icon_label, .window_title => {
+            _ = terminal.emulator.printReply(
+                "\x1b]l{s}\x1b\\",
+                .{terminal.emulator.title[0..terminal.emulator.title_len]},
+            ) orelse return;
         },
-
-        .xterm_winops => |op| {
-            const buffer = terminal.emulator.reply_buffer[terminal.emulator.reply_len..];
-            switch (op) {
-                .text_area_size_in_pixels => {},
-
-                .text_area_size_in_chars,
-                .screen_size_in_chars,
-                => {
-                    const rows = terminal.grid.visable_rows;
-                    const cols = terminal.grid.rows_width;
-
-                    const reply = std.fmt.bufPrint(
-                        buffer,
-                        "\x1b[8;{d};{d}t",
-                        .{ rows, cols },
-                    ) catch return;
-
-                    terminal.emulator.reply_len += reply.len;
-                },
-
-                .icon_label, .window_title => {
-                    const reply = std.fmt.bufPrint(
-                        buffer,
-                        "\x1b]l{s}\x1b\\",
-                        .{terminal.emulator.title[0..terminal.emulator.title_len]},
-                    ) catch return;
-
-                    terminal.emulator.reply_len += reply.len;
-                },
-                else => {},
-            }
-        },
+        else => {},
     }
 }
 
 fn decodeCsi(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
-    // The branches below that handle private markers inspect the intermediates
-    // themselves. Every other CSI this decoder knows is the plain form
-    // `CSI Ps... F`, so anything with intermediates (`?`, `>`, `!`, space, ...)
-    // is a different function we do not implement.
+    // The handlers below that accept private markers inspect intermediates
+    // themselves. Every other CSI this decoder knows is plain `CSI Ps... F`.
     switch (char) {
         'n', 'h', 'l', 'q', 'y' => {},
         else => if (state.num_intermediate_chars != 0) {
@@ -429,132 +426,131 @@ fn decodeCsi(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
     switch (char) {
         'm' => decodeSgr(state, out),
 
-        'A' => emitCursorRelative(out, 0, -countParam(state, 0)), // Cursor Up
-        'B' => emitCursorRelative(out, 0, countParam(state, 0)), // Cursor Down
-        'C' => emitCursorRelative(out, countParam(state, 0), 0), // Cursor Right
-        'D' => emitCursorRelative(out, -countParam(state, 0), 0), // Cursor Left
+        'A' => emitCursorRelative(out, 0, -countParam(state, 0)),
+        'B' => emitCursorRelative(out, 0, countParam(state, 0)),
+        'C' => emitCursorRelative(out, countParam(state, 0), 0),
+        'D' => emitCursorRelative(out, -countParam(state, 0), 0),
 
-        'H', 'f' => { // Cursor Position
-            const row = positionParam(state, 0, 1);
-            const col = positionParam(state, 1, 1);
-            out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .x = col, .y = row } } });
-        },
-        'J' => out.pushAssumeCapacity(.{ .erase_display = eraseMode(paramOr(state, 0, 0)) }), // Erase in Display
-        'K' => out.pushAssumeCapacity(.{ .erase_line = eraseMode(paramOr(state, 0, 0)) }), // Erase in Line
-        'P' => out.pushAssumeCapacity(.{ .delete_chars = countParamU16(state, 0) }), // DCH — Delete Character(s)
-        '@' => out.pushAssumeCapacity(.{ .insert_chars = countParamU16(state, 0) }), // ICH — Insert Character(s)
-        'X' => out.pushAssumeCapacity(.{ .erase_chars = countParamU16(state, 0) }), // ECH — Erase Character(s)
-        'L' => out.pushAssumeCapacity(.{ .insert_lines = countParamU16(state, 0) }), // IL — Insert Line(s)
-        'M' => out.pushAssumeCapacity(.{ .delete_lines = countParamU16(state, 0) }), // DL — Delete Line(s)
-        'S' => out.pushAssumeCapacity(.{ .scroll_up = countParamU16(state, 0) }), // SU — Scroll Up
-        'T' => out.pushAssumeCapacity(.{ .scroll_down = countParamU16(state, 0) }), // SD — Scroll Down
-        'r' => { // DECSTBM — Set Top and Bottom Margins
-            const top = positionParam(state, 0, 1);
-            const bottom = positionParam(state, 1, 0);
-            out.pushAssumeCapacity(.{ .set_scroll_region = .{ .top = top, .bottom = bottom } });
-        },
-        'd' => { // VPA — Vertical Position Absolute
-            const row = positionParam(state, 0, 1);
-            out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .y = row } } });
-        },
-        'G' => { // CHA — Cursor Horizontal Absolute
-            const col = positionParam(state, 0, 1);
-            out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .x = col } } });
-        },
-        's' => if (state.num_params >= 2)
-            // `CSI Pl ; Pr s` is DECSLRM (set left/right margins), not SCOSC.
-            warnUnhandledCsi(state, char)
-        else
-            out.pushAssumeCapacity(.save_cursor),
+        'H', 'f' => out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{
+            .x = positionParam(state, 1, 1),
+            .y = positionParam(state, 0, 1),
+        } } }),
+
+        'J' => out.pushAssumeCapacity(.{ .erase_display = eraseMode(paramOr(state, 0, 0)) }),
+        'K' => out.pushAssumeCapacity(.{ .erase_line = eraseMode(paramOr(state, 0, 0)) }),
+        'P' => out.pushAssumeCapacity(.{ .delete_chars = countParamU16(state, 0) }),
+        '@' => out.pushAssumeCapacity(.{ .insert_chars = countParamU16(state, 0) }),
+        'X' => out.pushAssumeCapacity(.{ .erase_chars = countParamU16(state, 0) }),
+        'L' => out.pushAssumeCapacity(.{ .insert_lines = countParamU16(state, 0) }),
+        'M' => out.pushAssumeCapacity(.{ .delete_lines = countParamU16(state, 0) }),
+        'S' => out.pushAssumeCapacity(.{ .scroll_up = countParamU16(state, 0) }),
+        'T' => out.pushAssumeCapacity(.{ .scroll_down = countParamU16(state, 0) }),
+
+        'r' => out.pushAssumeCapacity(.{ .set_scroll_region = .{
+            .top = positionParam(state, 0, 1),
+            .bottom = positionParam(state, 1, 0),
+        } }),
+        'd' => out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .y = positionParam(state, 0, 1) } } }),
+        'G' => out.pushAssumeCapacity(.{ .cursor_move = .{ .abs = .{ .x = positionParam(state, 0, 1) } } }),
+
+        's' => decodeCsiSaveCursor(state, char, out),
         'u' => out.pushAssumeCapacity(.restore_cursor),
 
-        'n' => { // DSR — Device Status Report
-            const is_private = state.num_intermediate_chars == 1 and
-                state.intermediate_chars[0] == '?';
+        'n' => decodeCsiDsr(state, char, out),
+        'h', 'l' => decodeCsiMode(state, char, out),
+        // `CSI > Ps q` is XTVERSION; `CSI Ps SP q` is DECSCUSR.
+        'q' => if (hasIntermediate(state, '>'))
+            decodeCsiXtVersion(state, char, out)
+        else
+            decodeCsiDecscusr(state, char, out),
+        'y' => decodeCsiDecrqcra(state, char, out),
+        't' => decodeCsiWinops(state, char, out),
+        'c' => decodeCsiDa(state, char, out),
 
-            if (paramOr(state, 0, 0) == 6 and
-                (state.num_intermediate_chars == 0 or is_private))
-            {
-                out.pushAssumeCapacity(.{ .cursor_pos_report = .{ .extended = is_private } });
-            } else {
-                warnUnhandledCsi(state, char);
-            }
-        },
-
-        'h', 'l' => {
-            const is_private = state.num_intermediate_chars == 1 and
-                state.intermediate_chars[0] == '?';
-
-            if (!is_private or state.num_params == 0) {
-                warnUnhandledCsi(state, char);
-                return;
-            }
-
-            var all_handled = true;
-            const params = state.params[0..@min(@as(usize, state.num_params), state.params.len)];
-            for (params) |mode| {
-                switch (mode) {
-                    25 => out.pushAssumeCapacity(.{ .set_cursor_visible = char == 'h' }),
-                    47, 1047, 1049 => out.pushAssumeCapacity(.{ .set_alt_screen = char == 'h' }),
-                    1048 => {
-                        if (char == 'h')
-                            out.pushAssumeCapacity(.save_cursor)
-                        else
-                            out.pushAssumeCapacity(.restore_cursor);
-                    },
-                    else => all_handled = false,
-                }
-            }
-
-            if (!all_handled) warnUnhandledCsi(state, char);
-        },
-        'q' => {
-            if (state.num_intermediate_chars == 1 and
-                state.intermediate_chars[0] == ' ')
-            {
-                const p = paramOr(state, 0, 0);
-                const blink = p == 0 or p & 1 == 1;
-                const shape: Emulator.CursorShape = switch (p) {
-                    3, 4 => .underline,
-                    5, 6 => .bar,
-                    else => .block,
-                };
-                out.pushAssumeCapacity(.{ .set_cursor_style = .{ .shape = shape, .blink = blink } });
-            } else {
-                warnUnhandledCsi(state, char);
-            }
-        },
-
-        'y' => {
-            if (state.num_intermediate_chars == 1 and state.intermediate_chars[0] == '*') {
-                var request = std.mem.zeroes(DECRQCRA);
-
-                if (state.num_params > 0) request.pid = @truncate(state.params[0]);
-                if (state.num_params > 1) request.pp = @truncate(state.params[1]);
-                if (state.num_params > 2) request.pt = @truncate(state.params[2]);
-                if (state.num_params > 3) request.pl = @truncate(state.params[3]);
-                if (state.num_params > 4) request.pb = @truncate(state.params[4]);
-                if (state.num_params > 5) request.pr = @truncate(state.params[5]);
-
-                out.pushAssumeCapacity(.{ .checksum_request = request });
-            } else {
-                warnUnhandledCsi(state, char);
-            }
-        },
-
-        't' => {
-            if (state.num_intermediate_chars == 0) {
-                const op: XtermWinops = @fromBackingInt(paramOr(state, 0, 0));
-                out.pushAssumeCapacity(.{ .xterm_winops = op });
-            } else {
-                warnUnhandledCsi(state, char);
-            }
-        },
-
-        else => {
-            warnUnhandledCsi(state, char);
-        },
+        else => warnUnhandledCsi(state, char),
     }
+}
+
+fn decodeCsiSaveCursor(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    // `CSI Pl ; Pr s` is DECSLRM (set left/right margins), not SCOSC.
+    if (state.num_params >= 2) return warnUnhandledCsi(state, char);
+    out.pushAssumeCapacity(.save_cursor);
+}
+
+fn decodeCsiDsr(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    const is_private = hasIntermediate(state, '?');
+    if (paramOr(state, 0, 0) == 6 and (state.num_intermediate_chars == 0 or is_private)) {
+        out.pushAssumeCapacity(.{ .cursor_pos_report = .{ .extended = is_private } });
+    } else {
+        warnUnhandledCsi(state, char);
+    }
+}
+
+fn decodeCsiMode(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (!hasIntermediate(state, '?') or state.num_params == 0) {
+        warnUnhandledCsi(state, char);
+        return;
+    }
+
+    var all_handled = true;
+    const params = state.params[0..@min(@as(usize, state.num_params), state.params.len)];
+    for (params) |mode| {
+        switch (mode) {
+            25 => out.pushAssumeCapacity(.{ .set_cursor_visible = char == 'h' }),
+            47, 1047, 1049 => out.pushAssumeCapacity(.{ .set_alt_screen = char == 'h' }),
+            1048 => out.pushAssumeCapacity(if (char == 'h') .save_cursor else .restore_cursor),
+            else => all_handled = false,
+        }
+    }
+
+    if (!all_handled) warnUnhandledCsi(state, char);
+}
+
+fn decodeCsiDecscusr(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (!hasIntermediate(state, ' ')) return warnUnhandledCsi(state, char);
+
+    const p = paramOr(state, 0, 0);
+    const blink = p == 0 or p & 1 == 1;
+    const shape: Emulator.CursorShape = switch (p) {
+        3, 4 => .underline,
+        5, 6 => .bar,
+        else => .block,
+    };
+    out.pushAssumeCapacity(.{ .set_cursor_style = .{ .shape = shape, .blink = blink } });
+}
+
+fn decodeCsiDecrqcra(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (!hasIntermediate(state, '*')) return warnUnhandledCsi(state, char);
+
+    var request = std.mem.zeroes(DECRQCRA);
+    if (state.num_params > 0) request.pid = @truncate(state.params[0]);
+    if (state.num_params > 1) request.pp = @truncate(state.params[1]);
+    if (state.num_params > 2) request.pt = @truncate(state.params[2]);
+    if (state.num_params > 3) request.pl = @truncate(state.params[3]);
+    if (state.num_params > 4) request.pb = @truncate(state.params[4]);
+    if (state.num_params > 5) request.pr = @truncate(state.params[5]);
+    out.pushAssumeCapacity(.{ .checksum_request = request });
+}
+
+fn decodeCsiWinops(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (state.num_intermediate_chars != 0) return warnUnhandledCsi(state, char);
+    out.pushAssumeCapacity(.{ .xterm_winops = @fromBackingInt(paramOr(state, 0, 0)) });
+}
+
+fn decodeCsiDa(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (state.num_intermediate_chars != 0) return warnUnhandledCsi(state, char);
+    if (paramOr(state, 0, 0) == 0)
+        out.pushAssumeCapacity(.device_attributes)
+    else
+        warnUnhandledCsi(state, char);
+}
+
+/// `CSI > Ps q`. Only called when the `>` intermediate is present.
+fn decodeCsiXtVersion(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
+    if (paramOr(state, 0, 0) == 0)
+        out.pushAssumeCapacity(.xtversion)
+    else
+        warnUnhandledCsi(state, char);
 }
 
 /// Render `state` as a readable escape sequence, e.g. `CSI ?1049h`.
@@ -618,7 +614,7 @@ fn warnUnhandledDcs(decoder: *Decoder, state: *const vt.ParserData, first_byte: 
 }
 
 fn decodeEsc(state: *const vt.ParserData, char: u8, out: *ActionQueue) void {
-    if (state.num_intermediate_chars == 1 and state.intermediate_chars[0] == '(') {
+    if (hasIntermediate(state, '(')) {
         switch (char) {
             '0' => out.pushAssumeCapacity(.{ .set_charset = .dec_special_graphics }),
             'B' => out.pushAssumeCapacity(.{ .set_charset = .ascii }),
@@ -687,63 +683,55 @@ fn decodeOsc(decoder: *Decoder, out: *ActionQueue) void {
     };
 
     const body = raw[semi_idx + 1 ..];
-
     switch (@as(OscCmd, @fromBackingInt(cmd_num))) {
         .set_window_and_icon_title => {
             out.pushAssumeCapacity(.{ .set_title = body });
             out.pushAssumeCapacity(.{ .set_icon_label = body });
         },
-        .set_window_title => {
-            out.pushAssumeCapacity(.{ .set_title = body });
-        },
-        .set_icon_title => {
-            out.pushAssumeCapacity(.{ .set_icon_label = body });
-        },
-        .conemu => {
-            if (!std.mem.startsWith(u8, body, "4;")) {
-                warn("unhandled OSC 9 (ConEmu): {f}", .{std.zig.fmtString(body)});
-                return;
-            }
-
-            var parts = std.mem.splitScalar(u8, body[2..], ';'); // after "4;"
-            const state_str = parts.next() orelse {
-                warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
-                return;
-            };
-            const state_int = std.fmt.parseInt(u3, state_str, 10) catch {
-                warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
-                return;
-            };
-
-            const progress_state: Emulator.ProgressBarState = switch (state_int) {
-                0 => .remove,
-                1 => .set,
-                2 => .@"error",
-                3 => .indeterminate,
-                4 => .pause,
-                else => {
-                    warn("unhandled ConEmu progress state {d}: {f}", .{
-                        state_int,
-                        std.zig.fmtString(body),
-                    });
-                    return;
-                },
-            };
-
-            const progress_val: u8 = if (parts.next()) |pct_str|
-                std.fmt.parseInt(u8, pct_str, 10) catch 0
-            else
-                0;
-
-            out.pushAssumeCapacity(.{ .set_progress = .{
-                .state = progress_state,
-                .value = progress_val,
-            } });
-        },
-        else => {
-            warn("unhandled OSC {d}: {f}", .{ cmd_num, std.zig.fmtString(body) });
-        },
+        .set_window_title => out.pushAssumeCapacity(.{ .set_title = body }),
+        .set_icon_title => out.pushAssumeCapacity(.{ .set_icon_label = body }),
+        .conemu => decodeOscConEmu(body, out),
+        else => warn("unhandled OSC {d}: {f}", .{ cmd_num, std.zig.fmtString(body) }),
     }
+}
+
+fn decodeOscConEmu(body: []const u8, out: *ActionQueue) void {
+    if (!std.mem.startsWith(u8, body, "4;")) {
+        warn("unhandled OSC 9 (ConEmu): {f}", .{std.zig.fmtString(body)});
+        return;
+    }
+
+    var parts = std.mem.splitScalar(u8, body[2..], ';'); // after "4;"
+    const state_str = parts.next() orelse {
+        warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
+        return;
+    };
+    const state_int = std.fmt.parseInt(u3, state_str, 10) catch {
+        warn("malformed ConEmu progress OSC: {f}", .{std.zig.fmtString(body)});
+        return;
+    };
+
+    const progress_state: Emulator.ProgressBarState = switch (state_int) {
+        0 => .remove,
+        1 => .set,
+        2 => .@"error",
+        3 => .indeterminate,
+        4 => .pause,
+        else => {
+            warn("unhandled ConEmu progress state {d}: {f}", .{ state_int, std.zig.fmtString(body) });
+            return;
+        },
+    };
+
+    const progress_val: u8 = if (parts.next()) |pct_str|
+        std.fmt.parseInt(u8, pct_str, 10) catch 0
+    else
+        0;
+
+    out.pushAssumeCapacity(.{ .set_progress = .{
+        .state = progress_state,
+        .value = progress_val,
+    } });
 }
 
 fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
@@ -757,10 +745,8 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
 
     var unhandled = false;
     var i: usize = 0;
-
     while (i < num_params) : (i += 1) {
         const p = state.params[i];
-
         switch (p) {
             0 => out.pushAssumeCapacity(.reset_style),
 
@@ -777,54 +763,18 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
             27 => emitAttr(out, .{ .inverse = false }, false),
             29 => emitAttr(out, .{ .strikethrough = false }, false),
 
-            30...37, 90...97 => {
-                const is_bright = p >= 90;
-                const base: u8 = if (is_bright) 90 else 30;
-                const offset: u8 = if (is_bright) 8 else 0;
-                const idx: u8 = @intCast((p - base) + offset);
-
-                out.pushAssumeCapacity(.{ .change_fg = .{ .ansi_index = @fromBackingInt(idx) } });
-            },
-            40...47, 100...107 => {
-                const is_bright = p >= 100;
-                const base: u8 = if (is_bright) 100 else 40;
-                const offset: u8 = if (is_bright) 8 else 0;
-                const idx: u8 = @intCast((p - base) + offset);
-
-                out.pushAssumeCapacity(.{ .change_bg = .{ .ansi_index = @fromBackingInt(idx) } });
-            },
+            30...37, 90...97 => out.pushAssumeCapacity(.{ .change_fg = .{ .ansi_index = sgrAnsiColor(p, 30, 90) } }),
+            40...47, 100...107 => out.pushAssumeCapacity(.{ .change_bg = .{ .ansi_index = sgrAnsiColor(p, 40, 100) } }),
 
             38, 48 => {
-                // 256-color: 38;5;N / 48;5;N
-                if (i + 2 < num_params and
-                    state.params[i + 1] == 5 and
-                    state.params[i + 2] < 256)
-                {
-                    const idx: u8 = @intCast(state.params[i + 2]);
-                    const value: VTColor = .{ .ansi_index = @fromBackingInt(idx) };
-
-                    if (p == 38)
-                        out.pushAssumeCapacity(.{ .change_fg = value })
+                if (parseSgrExtendedColor(state.params[0..num_params], i)) |ext| {
+                    const action: Action = if (p == 38)
+                        .{ .change_fg = ext.color }
                     else
-                        out.pushAssumeCapacity(.{ .change_bg = value });
-
-                    i += 2;
-                }
-                // Truecolor: 38;2;R;G;B / 48;2;R;G;B
-                else if (i + 4 < num_params and state.params[i + 1] == 2) {
-                    const r: u8 = @intCast(@min(state.params[i + 2], 255));
-                    const g: u8 = @intCast(@min(state.params[i + 3], 255));
-                    const b: u8 = @intCast(@min(state.params[i + 4], 255));
-                    const value: VTColor = .{ .true_color = .rgba(r, g, b, 255) };
-
-                    if (p == 38)
-                        out.pushAssumeCapacity(.{ .change_fg = value })
-                    else
-                        out.pushAssumeCapacity(.{ .change_bg = value });
-
-                    i += 4;
+                        .{ .change_bg = ext.color };
+                    out.pushAssumeCapacity(action);
+                    i += ext.consumed;
                 } else {
-                    // Truncated or unknown extended color form.
                     unhandled = true;
                 }
             },
@@ -837,6 +787,40 @@ fn decodeSgr(state: *const vt.ParserData, out: *ActionQueue) void {
     }
 
     if (unhandled) warnUnhandledCsi(state, 'm');
+}
+
+fn sgrAnsiColor(p: u32, normal_base: u8, bright_base: u8) color.ansi.ColorIndex {
+    const is_bright = p >= bright_base;
+    const base: u8 = if (is_bright) bright_base else normal_base;
+    const offset: u8 = if (is_bright) 8 else 0;
+    return @fromBackingInt(@as(u8, @intCast((p - base) + offset)));
+}
+
+const SgrExtendedColor = struct { color: VTColor, consumed: usize };
+
+fn parseSgrExtendedColor(params: []const u32, i: usize) ?SgrExtendedColor {
+    // 256-color: 38;5;N / 48;5;N
+    if (i + 2 < params.len and params[i + 1] == 5 and params[i + 2] < 256) {
+        return .{
+            .color = .{ .ansi_index = @fromBackingInt(@as(u8, @intCast(params[i + 2]))) },
+            .consumed = 2,
+        };
+    }
+
+    // Truecolor: 38;2;R;G;B / 48;2;R;G;B
+    if (i + 4 < params.len and params[i + 1] == 2) {
+        return .{
+            .color = .{ .true_color = .rgba(
+                @intCast(@min(params[i + 2], 255)),
+                @intCast(@min(params[i + 3], 255)),
+                @intCast(@min(params[i + 4], 255)),
+                255,
+            ) },
+            .consumed = 4,
+        };
+    }
+
+    return null;
 }
 
 fn decodePrint(decoder: *Decoder, char: u8, out: *ActionQueue) void {
@@ -916,6 +900,16 @@ fn emitAttr(out: *ActionQueue, to_set: color.ansi.Flags, on: bool) void {
 
 fn emitCursorRelative(out: *ActionQueue, dx: i32, dy: i32) void {
     out.pushAssumeCapacity(.{ .cursor_move = .{ .relative = .{ .dx = dx, .dy = dy } } });
+}
+
+fn hasIntermediate(state: *const vt.ParserData, ch: u8) bool {
+    return state.num_intermediate_chars == 1 and state.intermediate_chars[0] == ch;
+}
+
+fn copyBounded(buf: []u8, value: []const u8) usize {
+    const n = @min(buf.len, value.len);
+    @memcpy(buf[0..n], value[0..n]);
+    return n;
 }
 
 fn hasParam(state: *const vt.ParserData, index: usize) bool {
@@ -1024,5 +1018,39 @@ test "DSR/DECXCPR decode into cursor position reports" {
             else => @panic("unexpected action"),
         }
         try std.testing.expect(ctx.actions.pop() == null);
+    }
+}
+
+test "DA1 and XTVERSION decode into their actions" {
+    const cases = [_]struct { seq: []const u8, tag: std.meta.Tag(Action) }{
+        .{ .seq = "\x1b[c", .tag = .device_attributes },
+        .{ .seq = "\x1b[0c", .tag = .device_attributes },
+        .{ .seq = "\x1b[>0q", .tag = .xtversion },
+        .{ .seq = "\x1b[>q", .tag = .xtversion },
+    };
+
+    for (cases) |case| {
+        var ctx: CPRTestContext = .{};
+        var parser = vt.VTParser.init(CPRTestContext.callback, &ctx);
+        parser.parse(case.seq);
+
+        const action = ctx.actions.pop() orelse @panic("missing action");
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(action));
+        try std.testing.expect(ctx.actions.pop() == null);
+    }
+}
+
+test "DECSCUSR still decodes after the XTVERSION dispatch change" {
+    var ctx: CPRTestContext = .{};
+    var parser = vt.VTParser.init(CPRTestContext.callback, &ctx);
+    parser.parse("\x1b[5 q");
+
+    const action = ctx.actions.pop() orelse @panic("missing action");
+    switch (action) {
+        .set_cursor_style => |st| {
+            try std.testing.expectEqual(Emulator.CursorShape.bar, st.shape);
+            try std.testing.expect(st.blink);
+        },
+        else => @panic("unexpected action"),
     }
 }

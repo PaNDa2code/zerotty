@@ -162,6 +162,7 @@ pub fn buildAppStep(b: *Build, cfg: Config, check_only: bool) !*Build.Step {
             if (b.top_level_steps.get("run") == null) {
                 const run_step = b.step("run", "run exe");
                 const exe_run = b.addRunArtifact(exe);
+                exe_run.addPassthruArgs();
 
                 // get the final exe in zig-out before running run step
                 run_step.dependOn(install);

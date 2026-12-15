@@ -267,8 +267,8 @@ pub fn run(self: *App) !void {
 
     var running = true;
 
-    // var frame_tik = std.Io.Timestamp.zero;
-    // var frames: usize = 0;
+    var frame_tik = std.Io.Timestamp.zero;
+    var frames: usize = 0;
 
     var cursor_tik = std.Io.Timestamp.zero;
 
@@ -486,21 +486,23 @@ pub fn run(self: *App) !void {
         _ = try self.renderer.render(scene);
         cache.new_added_entries.clearRetainingCapacity();
 
-        // frames += 1;
+        frames += 1;
 
-        // const frame_diff = frame_tik.untilNow(self.io, .real);
+        const frame_diff = frame_tik.untilNow(self.io, .real);
 
-        // if (frame_diff.nanoseconds >= std.time.ns_per_s) {
-        //     const secands = @as(f64, @floatFromInt(frame_diff.nanoseconds)) * (1.0 / @as(comptime_float, std.time.ns_per_s));
-        //     const fps = @as(f64, @floatFromInt(frames)) / secands;
-        //
-        //     var buf: [255]u8 = undefined;
-        //     const title = try std.fmt.bufPrintSentinel(buf[0 .. buf.len - 1], "zerotty - FPS: {:.02}", .{fps}, 0);
-        //     try self.platform.current_window.?.setTitle(buf[0..title.len]);
-        //
-        //     frames = 0;
-        //     frame_tik = .now(self.io, .real);
-        // }
+        if (frame_diff.nanoseconds >= std.time.ns_per_s) {
+            const window_title = self.terminal.emulator.title[0..self.terminal.emulator.title_len];
+
+            const secands = @as(f64, @floatFromInt(frame_diff.nanoseconds)) * (1.0 / @as(comptime_float, std.time.ns_per_s));
+            const fps = @as(f64, @floatFromInt(frames)) / secands;
+
+            var buf: [255]u8 = undefined;
+            const title = try std.fmt.bufPrintSentinel(buf[0 .. buf.len - 1], "{s} - FPS: {:.02}", .{window_title, fps}, 0);
+            try self.platform.current_window.?.setTitle(buf[0..title.len]);
+
+            frames = 0;
+            frame_tik = .now(self.io, .real);
+        }
 
         const cursor_diff = cursor_tik.untilNow(self.io, .real);
 
@@ -509,12 +511,12 @@ pub fn run(self: *App) !void {
             cursor_tik = .now(self.io, .real);
         }
 
-        if (self.terminal.emulator.title_updated) {
-            const window_title = self.terminal.emulator.title[0..self.terminal.emulator.title_len];
-            try self.platform.current_window.?.setTitle(window_title);
-
-            self.terminal.emulator.title_updated = false;
-        }
+        // if (self.terminal.emulator.title_updated) {
+        //     const window_title = self.terminal.emulator.title[0..self.terminal.emulator.title_len];
+        //     try self.platform.current_window.?.setTitle(window_title);
+        //
+        //     self.terminal.emulator.title_updated = false;
+        // }
     }
 }
 

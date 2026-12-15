@@ -80,11 +80,29 @@ icon_label_len: usize = 0,
 icon_label_updated: bool = false,
 
 /// some commands needs to write data to the pty like CPR (cursor position report)
-reply_buffer: [512]u8 = undefined,
-reply_len: usize = 0,
+replay_buffer: [512]u8 = undefined,
+reply_writer: std.Io.Writer = .fixed(&.{}),
 
-pub fn takeReply(emulator: *Emulator) []const u8 {
-    const reply = emulator.reply_buffer[0..emulator.reply_len];
-    emulator.reply_len = 0;
+/// `std.Io.Writer.fixed` captures the buffer slice, so the writer must be
+/// repointed after the emulator is at its final address.
+pub fn initReplyWriter(self: *Emulator) void {
+    self.reply_writer = .fixed(&self.replay_buffer);
+}
+
+pub fn takeReply(self: *Emulator) []const u8 {
+    const reply = self.reply_writer.buffered();
+    self.reply_writer.end = 0;
     return reply;
+}
+
+/// Format a PTY reply into the replay buffer. On success returns the bytes
+/// just written (for logging); on overflow rolls back and returns null.
+pub fn printReply(self: *Emulator, comptime fmt: []const u8, args: anytype) ?[]const u8 {
+    const w = &self.reply_writer;
+    const start = w.end;
+    w.print(fmt, args) catch {
+        w.end = start;
+        return null;
+    };
+    return w.buffer[start..w.end];
 }

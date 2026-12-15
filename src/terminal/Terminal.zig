@@ -81,6 +81,8 @@ pub fn init(
         },
     };
 
+    terminal.emulator.initReplyWriter();
+
     return terminal;
 }
 
