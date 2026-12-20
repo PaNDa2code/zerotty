@@ -1,6 +1,6 @@
 const std = @import("std");
 const vt = @import("vtparse");
-const Terminal = @import("Terminal.zig");
+const Terminal = @import("Engine.zig");
 const Emulator = @import("Emulator.zig");
 const zerotty = @import("zerotty");
 const build_options = @import("build_options");

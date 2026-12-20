@@ -1,8 +1,10 @@
 pub const color = @import("color.zig");
 pub const grid = @import("grid/root.zig");
 
+pub const Grid = grid.Grid;
+
 pub const Session = @import("Session.zig");
-pub const Terminal = @import("Terminal.zig");
+pub const Engine = @import("Engine.zig");
 
 comptime {
     @import("std").testing.refAllDecls(@This());

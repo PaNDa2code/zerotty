@@ -5,6 +5,7 @@ const cli = @import("build/cli.zig");
 const app = @import("build/app.zig");
 const profile = @import("build/profile.zig");
 const tests = @import("build/tests.zig");
+const bench = @import("build/bench.zig");
 const release_pipeline = @import("build/release_pipeline.zig");
 
 pub fn build(b: *Build) !void {
@@ -19,6 +20,7 @@ pub fn build(b: *Build) !void {
             const cfg = profile.resolveProfile(b, prof);
             const build_step = try app.buildAppStep(b, cfg, false);
             b.default_step.dependOn(build_step);
+            _ = try bench.addBenchStep(b, cfg);
         },
         .multi_build => |profs| {
             for (profs) |prof| {
@@ -33,4 +35,3 @@ pub fn build(b: *Build) !void {
         },
     }
 }
-

@@ -6,7 +6,8 @@ const zerotty = @import("zerotty");
 const color = zerotty.terminal.color;
 const Platform = zerotty.system.platform.Platform;
 const font = zerotty.font;
-const Terminal = zerotty.terminal.Terminal;
+const Engine = zerotty.terminal.Engine;
+const Session = zerotty.terminal.Session;
 const AssetsManager = zerotty.AssetsManager;
 const TextInstance = zerotty.renderer.vertex.TextInstance;
 const Renderer = zerotty.renderer.Renderer;
@@ -29,7 +30,8 @@ platform: Platform,
 renderer: Renderer,
 
 buffers: [1][]u8,
-terminal: *Terminal,
+session: Session,
+terminal: *Engine,
 
 cell_width: u32,
 cell_height: u32,
@@ -180,19 +182,31 @@ pub fn init(
         break :blk &cmd_args;
     } else &.{};
 
-    const terminal = try Terminal.init(io, environ_map, allocator, .{
-        .shell_path = exe_path,
-        .shell_args = exe_args,
-        .cwd_path = cli_args.cwd,
+    var session = try Session.init(
+        io,
+        environ_map,
+        allocator,
+        exe_path,
+        cli_args.cwd,
+        exe_args,
+        @intCast(initial_rows),
+        @intCast(initial_cols),
+    );
+    errdefer session.deinit();
+
+    const terminal = try Engine.init(allocator, .{
         .rows = initial_rows,
         .cols = initial_cols,
         .fg_color = config.fg_color,
         .bg_color = config.bg_color,
     });
+    errdefer terminal.deinit();
 
     const buf = try allocator.alloc(u8, 64 * 1024);
+    errdefer allocator.free(buf);
 
     const storage = try allocator.alloc(std.Io.Operation.Storage, 1);
+    errdefer allocator.free(storage);
     const batch = std.Io.Batch.init(storage);
 
     return .{
@@ -205,6 +219,7 @@ pub fn init(
         .renderer = renderer,
 
         .buffers = .{buf},
+        .session = session,
         .terminal = terminal,
 
         .cell_width = cell_width,
@@ -279,7 +294,7 @@ pub fn run(self: *App) !void {
 
     _ = self.io_batch.add(.{
         .file_read_streaming = .{
-            .file = self.terminal.session.pty.readFile(),
+            .file = self.session.pty.readFile(),
             .data = self.buffers[0..],
         },
     });
@@ -315,11 +330,11 @@ pub fn run(self: *App) !void {
             };
 
             log.debug("pty bytes = {b64}", .{self.buffers[0][0..n]});
-            self.terminal.vtparser.parse(self.buffers[0][0..n]);
+            self.terminal.feed(self.buffers[0][0..n]);
 
             // VT only queues reply bytes (e.g. CPR). Writing them is the
             // system layer's job, just like writing keystrokes.
-            const reply = self.terminal.emulator.takeReply();
+            const reply = self.terminal.takeReply();
             if (reply.len != 0) {
                 var sink = self.inputSink();
                 try sink.sink.write(self.io, reply);
@@ -327,14 +342,14 @@ pub fn run(self: *App) !void {
 
             self.io_batch.addAt(completion.index, .{
                 .file_read_streaming = .{
-                    .file = self.terminal.session.pty.readFile(),
+                    .file = self.session.pty.readFile(),
                     .data = self.buffers[0..],
                 },
             });
         }
 
         const shell_exit =
-            try self.terminal.session.shell.wait(false);
+            try self.session.shell.wait(false);
 
         if (shell_exit == .ended) break;
 
@@ -354,7 +369,7 @@ pub fn run(self: *App) !void {
                     const cols = @max(1, size.width / self.cell_width);
                     const rows = @max(1, size.height / self.cell_height);
 
-                    try self.terminal.session.resize(
+                    try self.session.resize(
                         @intCast(rows),
                         @intCast(cols),
                     );
@@ -497,7 +512,7 @@ pub fn run(self: *App) !void {
             const fps = @as(f64, @floatFromInt(frames)) / secands;
 
             var buf: [255]u8 = undefined;
-            const title = try std.fmt.bufPrintSentinel(buf[0 .. buf.len - 1], "{s} - FPS: {:.02}", .{window_title, fps}, 0);
+            const title = try std.fmt.bufPrintSentinel(buf[0 .. buf.len - 1], "{s} - FPS: {:.02}", .{ window_title, fps }, 0);
             try self.platform.current_window.?.setTitle(buf[0..title.len]);
 
             frames = 0;
@@ -524,6 +539,7 @@ pub fn deinit(self: *App) void {
     self.renderer.deinit();
     self.platform.deinit();
     self.terminal.deinit();
+    self.session.deinit();
     self.allocator.free(self.buffers[0]);
     // self.io_event_loop.deinit(self.allocator);
     self.bg_color_data.deinit(self.allocator);
@@ -612,7 +628,7 @@ const AppSink = struct {
 
     fn write(sink: *InputHandler.Sink, io: std.Io, data: []const u8) anyerror!void {
         const self: *AppSink = @fieldParentPtr("sink", sink);
-        try self.app.terminal.session.shell.stdin.?.writeStreamingAll(io, data);
+        try self.app.session.shell.stdin.?.writeStreamingAll(io, data);
     }
     fn scrollUp(sink: *InputHandler.Sink, lines: u32) void {
         const self: *AppSink = @fieldParentPtr("sink", sink);
@@ -629,7 +645,7 @@ const AppSink = struct {
     fn paste(sink: *InputHandler.Sink, io: std.Io) anyerror!void {
         const self: *AppSink = @fieldParentPtr("sink", sink);
         const str = self.app.platform.clipboard.getString();
-        try self.app.terminal.session.shell.stdin.?.writeStreamingAll(io, str);
+        try self.app.session.shell.stdin.?.writeStreamingAll(io, str);
     }
     fn changeFontSize(sink: *InputHandler.Sink, delta: i32) void {
         const self: *AppSink = @fieldParentPtr("sink", sink);

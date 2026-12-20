@@ -68,6 +68,10 @@
             .url = "git+https://github.com/ThomasDickey/esctest2#82893b9fcf97cedc5c856d70dc2fbfde8a3bc6bb",
             .hash = "N-V-__8AAAR3BwDJgCOPymdOBG9tmWy0FClsqI5Y6Mpy3mkd",
         },
+        .zbench = .{
+            .url = "https://github.com/hendriknielaender/zbench/archive/f12a2262bcd9d300207890555c577da5e29de453.tar.gz",
+            .hash = "zbench-0.14.1-YTdc781OAQCR6wxqkgAwm9bG4TnFGzm8c9aE-ZPiTAU1",
+        },
     },
     .paths = .{
         "build.zig",
