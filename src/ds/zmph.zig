@@ -68,7 +68,6 @@ pub fn PerfectHashMap(comptime K: type, comptime V: type) type {
         kvs: *const KVs = &empty_kvs,
         len: usize = 0,
         displacement_table: [*]const isize = &empty_disps,
-        allocator: Allocator = undefined,
 
         const int_slot = @sizeOf(i128);
 
@@ -237,7 +236,6 @@ pub fn PerfectHashMap(comptime K: type, comptime V: type) type {
             const final_kvs = kvs;
             return .{
                 .kvs = final_kvs,
-                .allocator = allocator,
                 .displacement_table = @ptrCast(displacement_table.ptr),
                 .len = n,
             };
@@ -342,12 +340,12 @@ pub fn PerfectHashMap(comptime K: type, comptime V: type) type {
             }
         }
 
-        pub fn deinit(self: *const Self) void {
-            self.allocator.free(self.kvs.keys[0..self.len]);
-            self.allocator.free(self.kvs.values[0..self.len]);
-            self.allocator.free(self.kvs.filled[0..self.len]);
-            self.allocator.destroy(self.kvs);
-            self.allocator.free(self.displacement_table[0..self.len]);
+        pub fn deinit(self: *const Self, allocator: Allocator) void {
+            allocator.free(self.kvs.keys[0..self.len]);
+            allocator.free(self.kvs.values[0..self.len]);
+            allocator.free(self.kvs.filled[0..self.len]);
+            allocator.destroy(self.kvs);
+            allocator.free(self.displacement_table[0..self.len]);
         }
 
         pub fn getIndex(self: *const Self, key: K) ?usize {
@@ -386,12 +384,63 @@ pub fn PerfectHashMap(comptime K: type, comptime V: type) type {
         pub fn get(self: *const Self, key: K) ?V {
             return self.kvs.values[self.getIndex(key) orelse return null];
         }
+
+        pub fn writeSerialized(self: *const Self, writer: *std.Io.Writer) !void {
+            const keys_bytes = std.mem.sliceAsBytes(self.kvs.keys[0..self.len]);
+            const values_bytes = std.mem.sliceAsBytes(self.kvs.values[0..self.len]);
+            const filled_bytes = std.mem.sliceAsBytes(self.kvs.filled[0..self.len]);
+            const displacement_table_bytes = std.mem.sliceAsBytes(self.displacement_table[0..self.len]);
+
+            try writer.writeInt(usize, self.len, .native);
+
+            var vec = [4][]const u8{
+                keys_bytes,   values_bytes,
+                filled_bytes, displacement_table_bytes,
+            };
+            try writer.writeVecAll(vec[0..]);
+        }
+
+        pub fn readSerialized(allocator: Allocator, reader: *std.Io.Reader) !Self {
+            var len_bytes: [@sizeOf(usize)]u8 = @splat(0);
+            try reader.readSliceAll(len_bytes[0..]);
+
+            const len = std.mem.readInt(usize, len_bytes[0..], .native);
+
+            const kvs_keys: []K = try allocator.alloc(K, len);
+            const kvs_values: []V = try allocator.alloc(V, len);
+            const kvs_filled: []bool = try allocator.alloc(bool, len);
+            const displacement_table: []isize = try allocator.alloc(isize, len);
+
+            const kvs = try allocator.create(KVs);
+
+            var vec = [4][]u8{
+                std.mem.sliceAsBytes(kvs_keys),
+                std.mem.sliceAsBytes(kvs_values),
+                std.mem.sliceAsBytes(kvs_filled),
+                std.mem.sliceAsBytes(displacement_table),
+            };
+
+            try reader.readVecAll(vec[0..]);
+
+            kvs.* = .{
+                .keys = kvs_keys.ptr,
+                .values = kvs_values.ptr,
+                .filled = kvs_filled.ptr,
+                .len = len,
+            };
+
+            return .{
+                .len = len,
+                .kvs = kvs,
+                .displacement_table = displacement_table.ptr,
+            };
+        }
     };
 }
 
 test "MinimalPerfectHashMap" {
     const map = try PerfectHashMap([]const u8, []const u8).init(std.testing.allocator, &words);
-    defer map.deinit();
+    defer map.deinit(std.testing.allocator);
 
     for (words) |word| {
         try std.testing.expectEqualStrings(word[0], map.get(word[0]).?);
@@ -402,6 +451,39 @@ test "MinimalPerfectComptimeHashMap" {
     const map = PerfectHashMap([]const u8, []const u8).comptimeInit(words);
     for (words) |word| {
         try std.testing.expectEqualStrings(word[0], map.get(word[0]).?);
+    }
+}
+
+test "MinimalPerfectHashMap.Serialization" {
+    const map = PerfectHashMap(usize, usize).comptimeInit([4]struct { usize, usize }{
+        .{ 1, 1 },
+        .{ 2, 2 },
+        .{ 3, 3 },
+        .{ 4, 4 },
+    });
+
+    const buffer_size = @sizeOf(usize) +
+        @sizeOf(usize) * 3 * map.len +
+        @sizeOf(bool) * map.len;
+
+    var buffer: [buffer_size]u8 = undefined;
+    var writer = std.Io.Writer.fixed(buffer[0..]);
+
+    try map.writeSerialized(&writer);
+
+    var reader = std.Io.Reader.fixed(buffer[0..]);
+
+    const readed_map = try PerfectHashMap(usize, usize).readSerialized(
+        std.testing.allocator,
+        &reader,
+    );
+    defer readed_map.deinit(std.testing.allocator);
+
+    for (1..5) |i| {
+        try std.testing.expectEqual(
+            map.get(i),
+            readed_map.get(i),
+        );
     }
 }
 
