@@ -617,6 +617,8 @@ fn inputSink(self: *App) AppSink {
             .scrollToBottomFn = AppSink.scrollToBottom,
             .pasteFn = AppSink.paste,
             .fontSizeFn = AppSink.changeFontSize,
+            .cellMetricsFn = AppSink.cellMetrics,
+            .mouseReportModeFn = AppSink.mouseReportMode,
         },
     };
 }
@@ -656,5 +658,21 @@ const AppSink = struct {
             else
                 @max(current - font_size_step, min_font_size);
         self.app.pending_font_size = new_size;
+    }
+    fn cellMetrics(sink: *InputHandler.Sink) InputHandler.CellMetrics {
+        const self: *AppSink = @fieldParentPtr("sink", sink);
+        return .{
+            .cell_width = self.app.cell_width,
+            .cell_height = self.app.cell_height,
+            .cols = @intCast(self.app.terminal.grid.rows_width),
+            .rows = @intCast(self.app.terminal.grid.visable_rows),
+        };
+    }
+    fn mouseReportMode(sink: *InputHandler.Sink) InputHandler.MouseReportMode {
+        const self: *AppSink = @fieldParentPtr("sink", sink);
+        return .{
+            .tracking = self.app.terminal.emulator.mouse_tracking,
+            .sgr = self.app.terminal.emulator.mouse_format_sgr,
+        };
     }
 };

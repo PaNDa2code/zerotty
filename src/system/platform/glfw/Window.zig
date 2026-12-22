@@ -1,24 +1,31 @@
 const Window = @This();
 
+const CallbackContext = struct {
+    event_queue: root.EventQueue = .empty,
+    last_x: f32 = 0,
+    last_y: f32 = 0,
+    pressed_button: ?mouse.MouseButton = null,
+};
+
 height: u32,
 width: u32,
 
 window: *c.GLFWwindow,
-event_queue: *root.EventQueue,
+ctx: *CallbackContext,
 
 pub fn nextEvent(self: *Window) ?root.Event {
-    return self.event_queue.pop();
+    return self.ctx.event_queue.pop();
 }
 
 pub fn destroy(self: Window, allocator: Allocator) void {
-    allocator.destroy(self.event_queue);
+    allocator.destroy(self.ctx);
 }
 
 pub fn create(allocator: Allocator, options: root.WindowOptions) !Window {
-    const event_queue = try allocator.create(root.EventQueue);
-    errdefer allocator.destroy(event_queue);
+    const ctx = try allocator.create(CallbackContext);
+    errdefer allocator.destroy(ctx);
 
-    event_queue.* = .empty;
+    ctx.* = .{};
 
     if (@import("builtin").mode == .debug)
         _ = c.glfwSetErrorCallback(callbacks.errorCallback);
@@ -52,7 +59,7 @@ pub fn create(allocator: Allocator, options: root.WindowOptions) !Window {
     var fb_h: c_int = 0;
     c.glfwGetFramebufferSize(glfw_window, &fb_w, &fb_h);
 
-    _ = c.glfwSetWindowUserPointer(glfw_window, event_queue);
+    _ = c.glfwSetWindowUserPointer(glfw_window, ctx);
     _ = c.glfwSetFramebufferSizeCallback(glfw_window, callbacks.framebufferSize);
     _ = c.glfwSetWindowCloseCallback(glfw_window, callbacks.windowClose);
     _ = c.glfwSetKeyCallback(glfw_window, callbacks.key);
@@ -70,7 +77,7 @@ pub fn create(allocator: Allocator, options: root.WindowOptions) !Window {
 
     return .{
         .window = glfw_window,
-        .event_queue = event_queue,
+        .ctx = ctx,
         .width = @intCast(fb_w),
         .height = @intCast(fb_h),
     };
@@ -117,12 +124,12 @@ fn hasEnv(name: []const u8) bool {
 }
 
 const callbacks = struct {
-    fn eventQueue(glfw_window: ?*c.GLFWwindow) ?*root.EventQueue {
+    fn context(glfw_window: ?*c.GLFWwindow) ?*CallbackContext {
         return @ptrCast(@alignCast(c.glfwGetWindowUserPointer(glfw_window) orelse return null));
     }
 
     fn key(glfw_window: ?*c.GLFWwindow, key_: c_int, scancode: c_int, action: c_int, mods: c_int) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         const event = root.Event{
             .input = .{
@@ -150,11 +157,11 @@ const callbacks = struct {
             },
         };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn char(glfw_window: ?*c.GLFWwindow, codepoint: c_uint) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         const event = root.Event{
             .input = .{
@@ -162,11 +169,11 @@ const callbacks = struct {
             },
         };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn scroll(glfw_window: ?*c.GLFWwindow, xoffset: f64, yoffset: f64) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         const event = root.Event{ .input = .{
             .mouse = .{ .scroll = .{
@@ -175,11 +182,11 @@ const callbacks = struct {
             } },
         } };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn framebufferSize(glfw_window: ?*c.GLFWwindow, width: c_int, height: c_int) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         const event = root.Event{
             .resize = .{
@@ -190,71 +197,69 @@ const callbacks = struct {
             },
         };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn mouseButton(glfw_window: ?*c.GLFWwindow, button: c_int, action: c_int, mods: c_int) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         _ = mods;
+
+        const btn: mouse.MouseButton = @fromBackingInt(@intCast(button));
+        const state: mouse.ButtonState = if (action == c.GLFW_PRESS) .press else .release;
+        ctx.pressed_button = switch (state) {
+            .press => btn,
+            .release => null,
+        };
 
         const event = root.Event{
             .input = .{
                 .mouse = .{
                     .button = .{
                         // mouse input enum matches the glfw mouse buttons enumeration
-                        .button = @fromBackingInt(@intCast(button)),
-                        .state = if (action == c.GLFW_PRESS) .press else .release,
+                        .button = btn,
+                        .state = state,
+                        .x = ctx.last_x,
+                        .y = ctx.last_y,
                     },
                 },
             },
         };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn cursorPos(glfw_window: ?*c.GLFWwindow, xpos: f64, ypos: f64) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
+        const ctx = context(glfw_window) orelse return;
 
         const new_x: f32 = @floatCast(xpos);
         const new_y: f32 = @floatCast(ypos);
-
-        var new_dx: f32 = 0;
-        var new_dy: f32 = 0;
-
-        if (queue.popLast()) |last_event| {
-            if (last_event == .input and last_event.input == .mouse and
-                last_event.input.mouse == .move)
-            {
-                new_dx = last_event.input.mouse.move.dx + new_x -
-                    last_event.input.mouse.move.x;
-                new_dy = last_event.input.mouse.move.dy + new_y -
-                    last_event.input.mouse.move.y;
-            } else {
-                queue.push(last_event) catch unreachable;
-            }
-        }
+        const dx = new_x - ctx.last_x;
+        const dy = new_y - ctx.last_y;
+        ctx.last_x = new_x;
+        ctx.last_y = new_y;
 
         const event = root.Event{
             .input = .{ .mouse = .{ .move = .{
                 .x = new_x,
                 .y = new_y,
-                .dx = new_dx,
-                .dy = new_dy,
+                .dx = dx,
+                .dy = dy,
+                .button = ctx.pressed_button,
             } } },
         };
 
-        queue.push(event) catch unreachable;
+        ctx.event_queue.push(event) catch unreachable;
     }
 
     fn windowClose(glfw_window: ?*c.GLFWwindow) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
-        queue.push(.close) catch unreachable;
+        const ctx = context(glfw_window) orelse return;
+        ctx.event_queue.push(.close) catch unreachable;
     }
 
     fn iconify(glfw_window: ?*c.GLFWwindow, iconified: c_int) callconv(.c) void {
-        const queue = eventQueue(glfw_window) orelse return;
-        queue.push(.{ .expose = iconified == c.GLFW_TRUE }) catch unreachable;
+        const ctx = context(glfw_window) orelse return;
+        ctx.event_queue.push(.{ .expose = iconified == c.GLFW_TRUE }) catch unreachable;
     }
 
     fn errorCallback(code: c_int, description: [*c]const u8) callconv(.c) void {
@@ -266,6 +271,7 @@ const std = @import("std");
 
 const root = @import("zerotty").system.platform;
 const keyboard = @import("zerotty").system.input.keyboard;
+const mouse = @import("zerotty").system.input.mouse;
 const c = @import("c_glfw");
 
 const Allocator = std.mem.Allocator;

@@ -97,6 +97,9 @@ pub const Action = union(enum) {
     reverse_index,
     set_alt_screen: bool,
 
+    set_mouse_tracking: @import("Emulator.zig").MouseTracking,
+    set_mouse_format_sgr: bool,
+
     linefeed,
     carriage_return,
     backspace,
@@ -279,6 +282,9 @@ pub fn apply(terminal: *Terminal, action: Action) void {
         .restore_cursor => applyRestoreCursor(terminal),
         .reverse_index => terminal.grid.reverseIndex(terminal.allocator) catch unreachable,
         .set_alt_screen => |on| terminal.setAltScreen(on) catch unreachable,
+
+        .set_mouse_tracking => |mode| terminal.emulator.mouse_tracking = mode,
+        .set_mouse_format_sgr => |on| terminal.emulator.mouse_format_sgr = on,
 
         .change_fg => |value| terminal.emulator.current_style.fg_color =
             resolveColor(terminal, value, terminal.emulator.default_style.fg_color),
@@ -499,6 +505,10 @@ fn decodeCsiMode(state: *const vt.ParserData, char: u8, out: *ActionQueue) void 
             25 => out.pushAssumeCapacity(.{ .set_cursor_visible = char == 'h' }),
             47, 1047, 1049 => out.pushAssumeCapacity(.{ .set_alt_screen = char == 'h' }),
             1048 => out.pushAssumeCapacity(if (char == 'h') .save_cursor else .restore_cursor),
+            1000 => out.pushAssumeCapacity(.{ .set_mouse_tracking = if (char == 'h') .normal else .none }),
+            1002 => out.pushAssumeCapacity(.{ .set_mouse_tracking = if (char == 'h') .button_event else .none }),
+            1003 => out.pushAssumeCapacity(.{ .set_mouse_tracking = if (char == 'h') .any_event else .none }),
+            1006 => out.pushAssumeCapacity(.{ .set_mouse_format_sgr = char == 'h' }),
             else => all_handled = false,
         }
     }

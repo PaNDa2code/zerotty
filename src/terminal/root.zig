@@ -5,6 +5,7 @@ pub const Grid = grid.Grid;
 
 pub const Session = @import("Session.zig");
 pub const Engine = @import("Engine.zig");
+pub const Emulator = @import("Emulator.zig");
 
 comptime {
     @import("std").testing.refAllDecls(@This());

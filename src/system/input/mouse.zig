@@ -15,6 +15,9 @@ pub const ButtonState = enum {
 pub const MouseButtonEvent = struct {
     button: MouseButton,
     state: ButtonState,
+
+    x: f32 = 0,
+    y: f32 = 0,
 };
 
 pub const MouseMoveEvent = struct {
@@ -22,6 +25,8 @@ pub const MouseMoveEvent = struct {
     y: f32,
     dx: f32 = 0,
     dy: f32 = 0,
+    /// Button held during this motion, if any (for drag reporting).
+    button: ?MouseButton = null,
 };
 
 pub const MouseScrollEvent = struct {

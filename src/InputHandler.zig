@@ -7,8 +7,21 @@ const input = zerotty.system.input;
 const keyboard = input.keyboard;
 const Key = keyboard.Key;
 const KeyEvent = keyboard.KeyEvent;
+const mouse = input.mouse;
 const InputEvent = input.InputEvent;
 const Grid = zerotty.terminal.Grid;
+
+pub const CellMetrics = struct {
+    cell_width: u32,
+    cell_height: u32,
+    cols: u32,
+    rows: u32,
+};
+
+pub const MouseReportMode = struct {
+    tracking: zerotty.terminal.Emulator.MouseTracking = .none,
+    sgr: bool = false,
+};
 
 /// Anything the handler needs to forward output to.
 pub const Sink = struct {
@@ -24,6 +37,10 @@ pub const Sink = struct {
     pasteFn: *const fn (sink: *Sink, io: std.Io) anyerror!void,
     /// Change the terminal font size: delta > 0 zooms in, delta < 0 zooms out.
     fontSizeFn: *const fn (sink: *Sink, delta: i32) void,
+    /// Current cell/grid metrics, used to map mouse pixel coords to grid cells.
+    cellMetricsFn: *const fn (sink: *Sink) CellMetrics,
+    /// Current terminal mouse reporting mode.
+    mouseReportModeFn: *const fn (sink: *Sink) MouseReportMode,
 
     pub fn write(self: *Sink, io: std.Io, data: []const u8) anyerror!void {
         return self.writeFn(self, io, data);
@@ -42,6 +59,12 @@ pub const Sink = struct {
     }
     pub fn changeFontSize(self: *Sink, delta: i32) void {
         self.fontSizeFn(self, delta);
+    }
+    pub fn cellMetrics(self: *Sink) CellMetrics {
+        return self.cellMetricsFn(self);
+    }
+    pub fn mouseReportMode(self: *Sink) MouseReportMode {
+        return self.mouseReportModeFn(self);
     }
 };
 
@@ -78,11 +101,84 @@ pub fn handle(sink: *Sink, io: std.Io, event: InputEvent) !void {
                     else if (lines < 0)
                         sink.scrollDown(@intCast(-lines));
                 },
-                // Button / move events could drive mouse reporting here later.
-                else => {},
+                .button => |b| {
+                    try sendMouseButton(sink, io, b);
+                },
+                .move => |m| {
+                    try sendMouseMove(sink, io, m);
+                },
             }
         },
     }
+}
+
+fn cellPos(sink: *Sink, x: f32, y: f32) struct { col: u16, row: u16 } {
+    const m = sink.cellMetrics();
+    const cw: f32 = @floatFromInt(@max(m.cell_width, 1));
+    const ch: f32 = @floatFromInt(@max(m.cell_height, 1));
+    const max_col: u16 = @intCast(@max(m.cols, 1));
+    const max_row: u16 = @intCast(@max(m.rows, 1));
+
+    const col_f = @floor(x / cw);
+    const row_f = @floor(y / ch);
+    const col: u16 = if (col_f < 0) 1 else @min(@as(u16, @intFromFloat(col_f)) + 1, max_col);
+    const row: u16 = if (row_f < 0) 1 else @min(@as(u16, @intFromFloat(row_f)) + 1, max_row);
+    return .{ .col = col, .row = row };
+}
+
+fn sendMouseButton(sink: *Sink, io: std.Io, b: mouse.MouseButtonEvent) !void {
+    const mode = sink.mouseReportMode();
+    if (mode.tracking == .none) return;
+    if (!mode.sgr) return; // only SGR (1006) encoding is supported for now
+
+    // SGR (1006) mouse encoding: CSI < Cb ; Cx ; Cy M/m
+    // Cb: button number (+32 motion, +64 scroll). Cx/Cy are 1-based cell coords.
+    const cb: u8 = switch (b.button) {
+        .left => 0,
+        .middle => 1,
+        .right => 2,
+        else => return, // unsupported button (wheel/buttons 4-5 handled elsewhere)
+    };
+    const pos = cellPos(sink, b.x, b.y);
+    const suffix: u8 = switch (b.state) {
+        .press => 'M',
+        .release => 'm',
+    };
+
+    var buf: [64]u8 = undefined;
+    const msg = try std.fmt.bufPrint(&buf, "\x1b[<{d};{d};{d}{c}", .{ cb, pos.col, pos.row, suffix });
+    try sink.write(io, msg);
+}
+
+fn sendMouseMove(sink: *Sink, io: std.Io, m: mouse.MouseMoveEvent) !void {
+    const mode = sink.mouseReportMode();
+    if (!mode.sgr) return; // only SGR (1006) encoding is supported for now
+
+    const base: u8 = switch (mode.tracking) {
+        .none, .normal => return,
+        .button_event => blk: {
+            const b = m.button orelse return; // only report motion while a button is held
+            break :blk switch (b) {
+                .left => 0,
+                .middle => 1,
+                .right => 2,
+                else => return,
+            };
+        },
+        .any_event => if (m.button) |b| switch (b) {
+            .left => 0,
+            .middle => 1,
+            .right => 2,
+            else => return,
+        } else 3, // no button pressed
+    };
+
+    const cb: u8 = base + 32; // motion bit
+    const pos = cellPos(sink, m.x, m.y);
+
+    var buf: [64]u8 = undefined;
+    const msg = try std.fmt.bufPrint(&buf, "\x1b[<{d};{d};{d}M", .{ cb, pos.col, pos.row });
+    try sink.write(io, msg);
 }
 
 fn handleKey(sink: *Sink, io: std.Io, kev: KeyEvent) !void {

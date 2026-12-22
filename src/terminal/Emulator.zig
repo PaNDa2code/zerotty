@@ -18,6 +18,13 @@ pub const CursorStyle = struct {
 
 pub const Charset = enum { ascii, dec_special_graphics };
 
+pub const MouseTracking = enum {
+    none,
+    normal,
+    button_event,
+    any_event,
+};
+
 pub const ProgressBarState = enum(u3) {
     remove = 0,
     set = 1,
@@ -70,6 +77,9 @@ saved_cursor: ?SavedCursor = null,
 
 cursor_style: CursorStyle = .{ .shape = .block, .blink = true, .color = .white },
 cursor_visible: bool = true,
+
+mouse_tracking: MouseTracking = .none,
+mouse_format_sgr: bool = false,
 
 title: [256]u8 = undefined,
 title_len: usize = 0,

@@ -53,7 +53,8 @@ pub fn pollEvents(self: *Platform) !void {
 }
 
 pub fn eventQueue(self: *Platform) *root.EventQueue {
-    return (self.getWindow() catch unreachable).event_queue;
+    const w = self.getWindow() catch unreachable;
+    return &w.ctx.event_queue;
 }
 
 fn getWindow(self: *Platform) !*Window {
